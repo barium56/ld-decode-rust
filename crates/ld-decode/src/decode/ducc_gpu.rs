@@ -859,7 +859,6 @@ pub(super) fn c2r(
 
 #[cfg(test)]
 mod probe {
-    use super::*;
     use rustfft::num_complex::Complex64;
 
     fn read_f64(path: &str) -> Vec<f64> {

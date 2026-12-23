@@ -23,6 +23,7 @@ enum Request {
     Quit,
 }
 
+#[allow(dead_code)]
 enum Reply {
     /// Filled buffer plus the number of valid samples.
     Data(Vec<f32>, usize),
@@ -52,7 +53,7 @@ impl Worker {
                     }
                 }
                 Request::Seek(sample) => {
-                    self.reader.seek_samples(sample);
+                    let _ = self.reader.seek_samples(sample);
                     if self.tx.send(Reply::Done).is_err() {
                         return;
                     }
@@ -69,6 +70,9 @@ impl Worker {
 pub struct PrefetchReader {
     tx: Sender<Request>,
     rx: Receiver<Reply>,
+    /// Worker thread handle; joined on drop so process exit never tears down
+    /// runtime/allocator state while the reader thread is still running.
+    handle: Option<std::thread::JoinHandle<()>>,
     /// Requests sent but not yet consumed; keeps the FIFO aligned.
     outstanding: usize,
     failed: bool,
@@ -93,13 +97,14 @@ impl PrefetchReader {
             rx: req_rx,
             tx: rep_tx,
         };
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("prefetch-reader".into())
             .spawn(move || worker.run())
             .context("spawn prefetch reader thread")?;
         Ok(Self {
             tx: req_tx,
             rx: rep_rx,
+            handle: Some(handle),
             outstanding: 0,
             failed: false,
         })
@@ -181,6 +186,7 @@ impl PrefetchReader {
     }
 
     /// Whether the worker is gone (worker thread exits with the process).
+    #[allow(dead_code)]
     pub fn is_failed(&self) -> bool {
         self.failed
     }
@@ -189,6 +195,9 @@ impl PrefetchReader {
 impl Drop for PrefetchReader {
     fn drop(&mut self) {
         let _ = self.tx.send(Request::Quit);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -199,4 +208,5 @@ pub fn spawn_prefetch(reader: DecodeReader) -> Result<PrefetchReader> {
 
 /// Queue depth: one in-flight read hides a full refill behind one field
 /// decode; deeper queues only add memory.
+#[allow(dead_code)]
 pub const PREFETCH_DEPTH: usize = 1;

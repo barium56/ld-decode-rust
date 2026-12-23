@@ -29,175 +29,86 @@ fn std_f32(values: &[f32]) -> f64 {
 }
 
 /// Port of `dropout_detect_demod`: a per-sample error map over the demodulated
-/// window.
+/// window (8.0 `dropout_flags`).
 fn dropout_detect_demod(field: &Field) -> Vec<bool> {
     let sub = std::env::var_os("LD_SUBTIME2").is_some();
     let s0 = std::time::Instant::now();
     let spec = &field.spec;
-
     let rfhpf = &field.data.rfhpf;
+    let n = rfhpf.len();
     let rfstd = std_f32(rfhpf);
-    let s_std = s0.elapsed().as_nanos() as u64;
+    let rf_lo = (-rfstd * 3.0) as f32;
+    let rf_hi = (rfstd * 3.0) as f32;
+    let rot_delay = spec.delays.video_rot.max(0) as usize;
 
-    // Combined pass: the original builds an `iserr_rf1` flag vector and then
-    // copies it `rotdelay` samples later (same contents, shifts only), so we
-    // write into the rotated index directly — bit-identical `iserr`.
-    let rotdelay = spec.delays.video_rot.max(0) as usize;
-    let mut iserr = vec![false; rfhpf.len()];
-    let thr = rfstd * 3.0;
-    // Destination-index space: element `gi` is fed by rfhpf[gi - rotdelay], so
-    // each chunk writes only its own slice (element-wise identical to the
-    // serial loop — same comparisons, same values, no shared state). Python
-    // compares the f32 array against the f64 scalar, promoting per-sample.
-    let stride = iserr.len().max(1).div_ceil(rayon::current_num_threads() * 16).max(1024);
-    iserr.par_chunks_mut(stride).enumerate().for_each(|(ci, chunk)| {
-        let base = ci * stride;
-        let lo = rotdelay;
-        let hi = lo + rfhpf.len();
-        for (i, flag) in chunk.iter_mut().enumerate() {
-            let gi = base + i;
-            if gi >= lo && gi < hi {
-                let v = f64::from(rfhpf[gi - lo]);
-                if v < -thr || v > thr {
-                    *flag = true;
-                }
-            }
-        }
-    });
-
-    let s_p1 = s0.elapsed().as_nanos() as u64;
-    // Build sets of min/max valid levels. The per-line sync ranges are
-    // narrow, so store them as intervals and let the element-wise pass test
-    // membership instead of materializing two 5.8M-element f32 vectors that
-    // are 99% default values.
     let iretohz = |ire: f64| field.levels.iretohz(ire);
+    let pal = spec.sys.pal;
+    let normal_min = iretohz(if pal { -70.0 } else { -50.0 });
+    let normal_max = iretohz(if pal { 150.0 } else { 160.0 });
+    let normal_min_05 = iretohz(-30.0);
+    let normal_max_05 = iretohz(115.0);
+    let hsync_len = field.lt.hsync.1 as i64;
+    let vsync_ire = spec.sys.vsync_ire;
+    let sync_min = iretohz(vsync_ire - if pal { 60.0 } else { 35.0 });
+    let sync_min_05 = iretohz(vsync_ire - 10.0);
+    let vsync_lines = field.get_vsync_lines();
     let demod = &field.data.video.demod;
     let demod_05 = &field.data.video.demod_05;
-    let pal = field.spec.sys.pal;
-    let valid_min_default = iretohz(if pal { -70.0 } else { -50.0 }) as f32;
-    let valid_max = iretohz(if pal { 150.0 } else { 160.0 }) as f32;
-    let valid_min05_default = iretohz(-30.0) as f32;
-    let valid_max05 = iretohz(115.0) as f32;
+    let demod_raw = &field.data.video.demod_raw;
+    let pilot: &[f32] = if pal { &field.data.video.demod_pilot } else { &[] };
+    let absurd_hz = spec.freq_hz_half * 0.75;
 
-    let hsync_len = field.lt.hsync.1 as usize;
-    let vsync_ire = field.spec.sys.vsync_ire; // SysParams (spec) vsync_ire
-    let sync_min = iretohz(vsync_ire - if pal { 60.0 } else { 35.0 }) as f32;
-    let sync_min_05 = iretohz(vsync_ire - 10.0) as f32;
-
-    let vsync_lines = field.get_vsync_lines();
-    let n = field.linelocs.len();
-
-    let mut sync_ranges: Vec<(usize, usize)> = Vec::new();
-    for l in 1..n.saturating_sub(1) {
-        let start = field.linelocs[l] as usize;
-        let end = if vsync_lines.contains(&l) {
-            field.linelocs[l + 1] as usize
+    // Sync regions, in linelocs order (equivalent to argsort of starts).
+    let mut ranges: Vec<(i64, i64)> = Vec::new();
+    for line in 1..field.linelocs.len() {
+        let start = field.linelocs[line] as i64;
+        let end = if vsync_lines.contains(&line) {
+            field.linelocs[line + 1] as i64
         } else {
             start + hsync_len
         };
-        let end = end.min(demod.len());
-        if end > start {
-            sync_ranges.push((start, end));
-        }
+        ranges.push((start, end));
     }
-    // Normalise to disjoint, sorted intervals. The union is exactly what the
-    // old full-length `sync_mask` marked true, but no per-field mask array is
-    // allocated, faulted in or read back (1.3M bools of allocator traffic and
-    // a per-sample load): the element-wise pass below walks these intervals
-    // forward inside each chunk, which is one compare per sample in the common
-    // case. Sorting also makes the chunk walk's starting point well defined.
-    sync_ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sync_ranges.len());
-    for &(s, e) in &sync_ranges {
-        match merged.last_mut() {
-            Some(last) if s <= last.1 => {
-                if e > last.1 {
-                    last.1 = e;
-                }
-            }
-            _ => merged.push((s, e)),
-        }
-    }
-    let sync_ranges = merged;
-
-    let s_vm = s0.elapsed().as_nanos() as u64;
-    // Absurd fluctuations in pre-deemp demod can only be caused by dropouts.
-    let demod_raw = &field.data.video.demod_raw;
-    let freq_hz_half = spec.freq_hz_half as f32;
-
-    // Element-wise synthesis: every `gi` reads only its own index of the
-    // demod arrays and writes its own flag — parallel chunks are bit-exact.
-    let stride = iserr.len().max(1).div_ceil(rayon::current_num_threads() * 16).max(1024);
-    iserr.par_chunks_mut(stride).enumerate().for_each(|(ci, chunk)| {
-        let gi0 = ci * stride;
-        let gi_end = gi0 + chunk.len();
-        // One straight-line scan per array instead of one fused loop that
-        // tested all three with three bounds guards per sample. `chunk` holds
-        // only this chunk's samples, so the scans stay independent.
-        //
-        // The threshold a level map uses depends on the sample's position, so
-        // the sync ranges are walked once per chunk and each segment is a plain
-        // scan with a fixed threshold. The predicate is unchanged: `vmin` is
-        // `sync_min` exactly on the samples the old mask marked.
-        let scan_levels = |arr: &[f32], valid_min: f32, s_min: f32, v_max: f32, chunk: &mut [bool]| {
-            let hi = arr.len().min(gi_end);
-            if gi0 >= hi {
-                return;
-            }
-            let mut seg = gi0;
-            // Resume at the last interval starting at or before `seg`; the
-            // walk below then only ever moves forward.
-            let mut ri = sync_ranges.partition_point(|&(s, _)| s <= seg);
-            if ri > 0 {
-                ri -= 1;
-            }
-            while seg < hi {
-                while ri < sync_ranges.len() && sync_ranges[ri].1 <= seg {
-                    ri += 1;
-                }
-                let (end, vmin) = match sync_ranges.get(ri) {
-                    Some(&(s, e)) if seg >= s => (e.min(hi), s_min),
-                    Some(&(s, _)) => (s.min(hi), valid_min),
-                    None => (hi, valid_min),
-                };
-                for gi in seg..end {
-                    let v = arr[gi];
-                    if v < vmin || v > v_max {
-                        chunk[gi - gi0] = true;
-                    }
-                }
-                seg = end;
-            }
-        };
-        // 1) RF highpass excursion: position-independent, no range walk.
-        let hi = demod_raw.len().min(gi_end);
-        for gi in gi0..hi {
-            if demod_raw[gi] > freq_hz_half {
-                chunk[gi - gi0] = true;
-            }
-        }
-        // 2) the demodulated video level map, 3) the 0.5 MHz one.
-        scan_levels(demod, valid_min_default, sync_min, valid_max, chunk);
-        scan_levels(demod_05, valid_min05_default, sync_min_05, valid_max05, chunk);
-    });
-
-    let s_p2 = s0.elapsed().as_nanos() as u64;
-    // Filter out dropouts outside the actual field.
-    let lo = field.linelocs.get(field.lineoffset + 1).copied().unwrap_or(0.0) as usize;
-    let hi = field
+    ranges.sort_by_key(|r| r.0);
+    let keep_start = field.linelocs.get(field.lineoffset + 1).copied().unwrap_or(0.0) as i64;
+    let keep_end = field
         .linelocs
         .get(field.lineoffset + field.linecount.unwrap_or(0) + 1)
         .copied()
-        .unwrap_or(iserr.len() as f64) as usize;
-    for i in 0..lo.min(iserr.len()) {
-        iserr[i] = false;
-    }
-    for i in hi..iserr.len() {
-        iserr[i] = false;
-    }
+        .unwrap_or(n as f64) as i64;
+    let lo = keep_start.max(0).min(n as i64) as usize;
+    let hi = keep_end.max(lo as i64).min(n as i64) as usize;
 
+    let mut iserr = vec![false; n];
+    let mut ri = 0usize;
+    for i in lo..hi {
+        let d = f64::from(demod[i]);
+        let d5 = f64::from(demod_05[i]);
+        let mut err = d < normal_min || d > normal_max
+            || d5 < normal_min_05 || d5 > normal_max_05;
+        let ds = if !pilot.is_empty() { d - f64::from(pilot[i]) } else { d };
+        let in_sync = {
+            while ri < ranges.len() && ranges[ri].1 <= i as i64 {
+                ri += 1;
+            }
+            ri < ranges.len() && ranges[ri].0 <= i as i64 && (i as i64) < ranges[ri].1
+        };
+        if err && in_sync
+            && sync_min <= ds && ds <= normal_max
+            && sync_min_05 <= d5 && d5 <= normal_max_05
+        {
+            err = false;
+        }
+        let rf_err = if i >= rot_delay {
+            let x = f64::from(rfhpf[i - rot_delay]);
+            x < f64::from(rf_lo) || x > f64::from(rf_hi)
+        } else {
+            false
+        };
+        iserr[i] = err || rf_err || f64::from(demod_raw[i]) > absurd_hz;
+    }
     if sub {
-        eprintln!("SUBTIME2 std={:.3} p1={:.3} vmin={:.3} p2={:.3} ms", s_std as f64 / 1e6, s_p1 as f64 / 1e6, s_vm as f64 / 1e6, s_p2 as f64 / 1e6);
+        eprintln!("SUBTIME2 total={:.3} ms", s0.elapsed().as_nanos() as f64 / 1e6);
     }
     iserr
 }
@@ -226,7 +137,7 @@ fn build_errlist(field: &Field, errmap: &[usize]) -> Vec<(f64, f64)> {
             curerr = (e as f64, e as f64);
         }
     }
-    errlist.push(curerr);
+    errlist.push((curerr.0 - 8.0, curerr.1 + 4.0));
 
     errlist
 }

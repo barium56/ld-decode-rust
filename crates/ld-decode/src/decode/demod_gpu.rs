@@ -604,6 +604,7 @@ impl GpuDemod {
                         demod_raw: cl(3),
                         demod_05: cl(1),
                         demod_burst: cl(2),
+                        demod_pilot: Vec::new(),
                         audio,
                         efm: efm[b * clen..(b + 1) * clen].to_vec(),
                     },

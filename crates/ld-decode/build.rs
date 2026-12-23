@@ -34,6 +34,7 @@
 // LD_SKIP_VENDOR_FFT=1: the native build is skipped entirely. Checking does not
 // link, so the missing symbols do not matter; a real build would fail loudly.
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(nightly_portable_simd)");
     println!("cargo:rerun-if-changed=../../vendor");
     println!("cargo:rerun-if-env-changed=LD_SKIP_VENDOR_FFT");
 

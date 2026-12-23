@@ -264,6 +264,33 @@ void FN(c2r_batch_rows)(int k, int n, const double *in, ptrdiff_t in_row_stride,
   }
 }
 
+// Batched inverse real FFT in SINGLE precision (ld-decode 8.0 video stack):
+// `k` rows of `n/2+1` complex<float> (row pitch `in_row_stride` complex
+// elements) inverted into `k` contiguous rows of `n` floats, normalized by
+// 1/n in float. Same ducc c2r<float> path scipy.fft.irfft(complex64, n)
+// takes; the caller zero-pads the half spectrum past the half-rate Nyquist.
+void FN(c2r_f32_batch_rows)(int k, int n, const float *in, ptrdiff_t in_row_stride, float *out) {
+  try {
+    duccq_engine_probe("c2r_f32_batch_rows");
+    force_simul_batch() = true;
+    shape_t shp{ (size_t)k, (size_t)(n/2+1) };
+    stride_t strd{ in_row_stride, 1 };
+    cfmav<complex<float>> cin((complex<float>*)in, shp, strd);
+    shape_t shpo{ (size_t)k, (size_t)n };
+    stride_t strdo{ (ptrdiff_t)n, 1 };
+    vfmav<float> cout(out, shpo, strdo);
+    c2r(cin, cout, shape_t{1}, BACKWARD, 1.0f/float(n), 1);
+    force_simul_batch() = false;
+  } catch (const std::exception &e) {
+    force_simul_batch() = false;
+    duccq_fail(e.what(), "c2r_f32_batch_rows");
+  }
+  catch (...) {
+    force_simul_batch() = false;
+    duccq_fail("unknown", "c2r_f32_batch_rows");
+  }
+}
+
 } // extern "C"
 
 extern "C" {

@@ -64,6 +64,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <memory>
 #include <vector>
 #include <complex>
+#include <mutex>
 #include <algorithm>
 #include "ducc0/infra/useful_macros.h"
 #include "ducc0/infra/error_handling.h"
@@ -200,7 +201,17 @@ template<typename T> shared_ptr<T> get_plan(size_t length, bool vectorize=false)
   static array<entry, nmax> cache{{{0,0,nullptr}}};
   static array<size_t, nmax> last_access{{0}};
   static size_t access_counter = 0;
+  // ld-decode Rust calls the FFT from several threads in parallel. With
+  // DUCC0_NO_LOWLEVEL_THREADING, ducc's Mutex/LockGuard are no-ops, so this
+  // plan cache would race (corrupting the cached shared_ptrs). Use a real
+  // std::mutex when low-level threading is disabled.
+#ifdef DUCC0_NO_LOWLEVEL_THREADING
+  static std::mutex mut;
+  using PlanCacheLock = std::lock_guard<std::mutex>;
+#else
   static Mutex mut;
+  using PlanCacheLock = LockGuard;
+#endif
 
   auto find_in_cache = [&]() -> shared_ptr<T>
     {
@@ -222,7 +233,7 @@ template<typename T> shared_ptr<T> get_plan(size_t length, bool vectorize=false)
     };
 
   {
-  LockGuard lock(mut);
+  PlanCacheLock lock(mut);
 
   auto p = find_in_cache();
   if (p) return p;
@@ -232,7 +243,7 @@ template<typename T> shared_ptr<T> get_plan(size_t length, bool vectorize=false)
   if (plan->footprint() > size_limit)  // too large for caching
     return plan;
   {
-  LockGuard lock(mut);
+  PlanCacheLock lock(mut);
 
   auto p = find_in_cache();
   if (p) return p;

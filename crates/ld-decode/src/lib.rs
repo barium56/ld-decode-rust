@@ -11,11 +11,23 @@ mod spec;
 mod vec_utils;
 
 pub use decode::{
-    Decoder, DecoderMetadata, DropOuts, FieldInfoEntry, LumaOutput, ScannedField, VitsMetrics,
-    WriteableField, BLOCKSIZE,
+    parse_build_version, CvbsField, CvbsOptions, CvbsSummary, CvbsWriter, Decoder, DecoderMetadata,
+    DropOuts, FieldInfoEntry, LumaOutput, ScannedField, SpeculationRow, VitsMetrics, WriteableField,
+    BLOCKSIZE,
 };
-pub use request::{ColorSystem, DecodeRequest, WowInterpolation};
+pub use request::{
+    ColorSystem, CvbsEncoding, DecodeRequest, EfmConfMode, EfmDemodKind, MtfServoReference,
+    WowInterpolation,
+};
 pub use spec::DecoderSpec;
+
+/// 8.0 reference build version reported in `.log`, the `.tbc.db` `capture`
+/// row and the CVBS `.meta` `cvbs_file` row (the newer Python 8.0 build used
+/// for the 2026-12-23 comparison outputs; the bundled snapshot reports
+/// `main:8.0.0pre1+git.d6055b30`).
+pub const REFERENCE_VERSION: &str = "main:8.0.0pre1+git.432b7e57";
+pub const REFERENCE_BRANCH: &str = "main";
+pub const REFERENCE_COMMIT: &str = "432b7e57";
 
 /// Demodulation thread budget set by [`set_worker_threads`] (0 = unset).
 static DEMOD_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

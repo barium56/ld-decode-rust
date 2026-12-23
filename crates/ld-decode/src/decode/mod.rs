@@ -11,7 +11,11 @@
 //! with its state intact and reports the earliest sample offset still needed.
 
 mod audio;
+mod calibrate;
+mod chroma_dg;
+mod cvbs;
 mod demodblock;
+pub use cvbs::{parse_build_version, CvbsField, CvbsOptions, CvbsSummary, CvbsWriter};
 // `--gpu`: the whole FM demodulator on an OpenCL device (`demod_gpu`, the
 // reference's arithmetic via `ducc_gpu`/`ducc_plan`) or, with `--gpu-fast`, the
 // Stockham/`atan2` path that is quicker but rounds differently. The OpenCL
@@ -23,8 +27,11 @@ mod ducc_plan;
 #[cfg(test)]
 mod probe_test;
 mod dropouts;
+mod efm_demod;
+#[allow(dead_code)]
 mod efm_pll;
 mod field;
+mod metrics;
 mod vits;
 
 use std::collections::{HashMap, VecDeque};
@@ -34,22 +41,87 @@ use anyhow::Result;
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::request::ColorSystem;
+use crate::request::{ColorSystem, EfmConfMode, EfmDemodKind};
 use rustfft::num_complex::Complex64;
 use crate::spec::{CalibLevels, DecoderSpec};
 use audio::audio_phase2;
 use demodblock::{BlockDecode, VideoChannels};
-use efm_pll::{process_pll_detached, EfmPll, EfmPllState};
+use efm_demod::EfmTimingDemod;
+use efm_pll::EfmPll;
 use field::{Field, FieldData, PrevField};
 
-pub(crate) use demodblock::{compute_mtf_pow, demod_block_cpu, DemodSpecRef};
+pub(crate) use demodblock::{demod_block_cpu, DemodSpecRef};
 pub(crate) use vits::pairwise_sum_f64;
+
+/// Selected EFM demodulator (`--efm_demod`): the 8.0 timing-recovery
+/// demodulator by default, or the legacy run-length PLL.
+enum EfmDemod {
+    Timing(EfmTimingDemod),
+    Pll(EfmPll),
+}
+
+impl EfmDemod {
+    fn new(spec: &DecoderSpec) -> Self {
+        match spec.efm_demod {
+            EfmDemodKind::Timing => EfmDemod::Timing(EfmTimingDemod::new(
+                spec.freq_hz,
+                spec.efm_eq_taps,
+            )),
+            EfmDemodKind::Pll => {
+                // Reference `efm_pll.EFM_PLL.__init__` hardcodes the 40 MSPS
+                // base period, independent of `--inputfreq`.
+                let mut p = EfmPll::new(efm_pll::REFERENCE_RATE_HZ);
+                p.init_gearshift();
+                EfmDemod::Pll(p)
+            }
+        }
+    }
+
+    fn process(&mut self, input: &[i16]) -> Vec<i8> {
+        match self {
+            EfmDemod::Timing(d) => d.process(input),
+            EfmDemod::Pll(d) => d.process(input),
+        }
+    }
+
+    fn flush(&mut self) -> Vec<i8> {
+        match self {
+            EfmDemod::Timing(d) => d.flush(),
+            EfmDemod::Pll(d) => d.flush(),
+        }
+    }
+
+    fn conf_view(&self) -> &[u8] {
+        match self {
+            EfmDemod::Timing(d) => d.conf_view(),
+            EfmDemod::Pll(d) => d.conf_view(),
+        }
+    }
+}
+
+/// 8.0 `efm_score.pack_t_conf`: the T-value keeps the low nibble and a 4-bit
+/// doubt rides the high nibble (`(~conf & 0xF0) | t`).
+fn pack_t_conf(t_values: &[i8], confidence: &[u8]) -> Vec<i8> {
+    assert_eq!(
+        t_values.len(),
+        confidence.len(),
+        "confidence must be 1:1 with T-values ({} vs {})",
+        confidence.len(),
+        t_values.len()
+    );
+    t_values
+        .iter()
+        .zip(confidence)
+        .map(|(&t, &conf)| (((!conf) & 0xF0) | ((t as u8) & 0x0F)) as i8)
+        .collect()
+}
 
 /// Python truthiness for a redo target: `if redo:` / `if adjusted is False
 /// and redo:` treat 0.0 as false. The reference computes redo targets as
 /// `self.fdoffset - offset` AFTER `fdoffset += offset`, so a redo of the very
 /// first field (or a redo landing exactly on sample 0) has target 0.0 and is
 /// silently cancelled there. Option::Some(0.0) in Rust would be truthy.
+#[allow(dead_code)]
 fn py_falsy_redo(target: f64) -> Option<f64> {
     if target == 0.0 { None } else { Some(target) }
 }
@@ -63,13 +135,13 @@ fn py_falsy_redo(target: f64) -> Option<f64> {
 /// cache).
 fn mtf_pow_memo_get(
     memo: &Mutex<HashMap<u64, Arc<Vec<Complex64>>>>,
-    mtf_filter: &[Complex64],
-    f_mtf: f64,
+    spec: &DecoderSpec,
+    scaled_mtf: f64,
 ) -> Option<Arc<Vec<Complex64>>> {
-    if f_mtf == 0.0 {
+    if scaled_mtf == 0.0 {
         return None;
     }
-    let key = f_mtf.to_bits();
+    let key = scaled_mtf.to_bits();
     let mut m = memo.lock().unwrap();
     if let Some(p) = m.get(&key) {
         return Some(Arc::clone(p));
@@ -78,7 +150,7 @@ fn mtf_pow_memo_get(
         m.clear();
     }
     let t = std::time::Instant::now();
-    let p = Arc::new(compute_mtf_pow(mtf_filter, f_mtf));
+    let p = Arc::new(spec.mtf_response_at(scaled_mtf));
     MTF_POW_NANOS.fetch_add(
         t.elapsed().as_nanos() as u64,
         std::sync::atomic::Ordering::Relaxed,
@@ -105,6 +177,16 @@ pub struct VitsMetrics {
     pub w_snr: Option<f64>,
     #[serde(rename = "bPSNR", skip_serializing_if = "Option::is_none")]
     pub b_psnr: Option<f64>,
+    #[serde(rename = "wSNRw", skip_serializing_if = "Option::is_none")]
+    pub w_snr_w: Option<f64>,
+    #[serde(rename = "bPSNRw", skip_serializing_if = "Option::is_none")]
+    pub b_psnr_w: Option<f64>,
+    #[serde(rename = "ntscLine19Burst70IRE", skip_serializing_if = "Option::is_none")]
+    pub ntsc_line19_burst70_ire: Option<f64>,
+    #[serde(rename = "ntscLine19Color3DRawSNR", skip_serializing_if = "Option::is_none")]
+    pub ntsc_line19_color_3d_raw_snr: Option<f64>,
+    #[serde(rename = "ntscLine19Burst0IRE", skip_serializing_if = "Option::is_none")]
+    pub ntsc_line19_burst0_ire: Option<f64>,
 }
 
 /// Detected dropouts, in TBC picture coordinates.
@@ -172,6 +254,8 @@ pub enum ScannedField {
         /// Frame number completed by this field, paired with the previous valid
         /// field of the same scan.
         frame_number: Option<i64>,
+        /// Whether decodeFrameNumber flagged an early CLV timecode.
+        early_clv: bool,
     },
 }
 
@@ -190,6 +274,7 @@ pub struct DecoderMetadata {
     pub colour_burst_end: i64,
     pub active_video_start: i64,
     pub active_video_end: i64,
+    pub capture_notes: Option<String>,
 }
 
 /// The luma picture of a decoded field.
@@ -223,8 +308,9 @@ impl LumaOutput {
 pub struct WriteableField {
     pub info: FieldInfoEntry,
     pub luma: LumaOutput,
-    /// Interleaved int16 stereo audio samples for the .pcm file.
-    pub audio: Vec<i16>,
+    /// Interleaved stereo audio samples (16-bit values, or 24-bit values for
+    /// CVBS output).
+    pub audio: Vec<i32>,
     /// Raw EFM samples (i16) before the PLL; the PLL runs at write time.
     pub efm_raw: Vec<i16>,
     /// EFM T-values (through the PLL) for the .efm file.
@@ -235,6 +321,10 @@ pub struct WriteableField {
     /// the decode loop from the speculation it spawned for this field; the PLL
     /// at `writeout` accepts a speculative result only when this token matches.
     pub efm_token: u64,
+    /// Inverse-MTF strength the field was decoded with (capture-notes record).
+    pub decoded_imtf_strength: f64,
+    /// CVBS writer snapshot (CVBS output mode only).
+    pub cvbs: Option<CvbsField>,
 }
 
 impl WriteableField {
@@ -247,6 +337,8 @@ impl WriteableField {
             efm: Vec::new(),
             linelocs: Vec::new(),
             efm_token: 0,
+            decoded_imtf_strength: 0.0,
+            cvbs: None,
         }
     }
 
@@ -257,6 +349,20 @@ impl WriteableField {
     pub fn luma(&self) -> &LumaOutput {
         &self.luma
     }
+}
+
+/// One `speculation_log` row (8.0 `_log_speculation`): a speculative field
+/// job was rejected, discarded, or the engine resynced, keyed to the field
+/// about to be committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeculationRow {
+    /// 0-based index of the field about to be committed (`fields_written`).
+    pub field_id: usize,
+    /// `int(fdoffset)` when the event was logged.
+    pub file_loc: u64,
+    /// `window-mismatch`, `resync`, `flush`, `params-adopted`, ...
+    pub reason: &'static str,
+    pub detail: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -279,79 +385,6 @@ impl WriteableField {
 // is why the output cannot change: the commit path installs exactly the state
 // the inline call would have produced.
 
-struct PllJob {
-    token: u64,
-    gen: u64,
-    state: EfmPllState,
-    input: Arc<Vec<i16>>,
-}
-
-struct PllSpec {
-    jobs: std::sync::mpsc::Sender<PllJob>,
-    done: std::sync::mpsc::Receiver<(u64, u64, EfmPllState, Vec<i8>)>,
-    next_token: u64,
-    commits: u64,
-    fallbacks: u64,
-    disabled: bool,
-}
-
-impl PllSpec {
-    fn new(disabled: bool) -> Self {
-        let (jobs, job_rx) = std::sync::mpsc::channel::<PllJob>();
-        let (done_tx, done) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("efm-pll-spec".into())
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                while let Ok(job) = job_rx.recv() {
-                    let (state, out) = process_pll_detached(job.state, &job.input);
-                    if done_tx.send((job.token, job.gen, state, out)).is_err() {
-                        break;
-                    }
-                }
-            })
-            .expect("spawn EFM PLL speculation thread");
-        Self {
-            jobs,
-            done,
-            next_token: 0,
-            commits: 0,
-            fallbacks: 0,
-            disabled,
-        }
-    }
-
-    /// Hand a field's EFM to the helper thread; returns the field's token.
-    fn submit(&mut self, gen: u64, state: EfmPllState, input: Arc<Vec<i16>>) -> u64 {
-        self.next_token += 1;
-        let token = self.next_token;
-        let _ = self.jobs.send(PllJob {
-            token,
-            gen,
-            state,
-            input,
-        });
-        token
-    }
-
-    /// The speculative result for `(token, gen)`, if the helper produced one.
-    /// Results for other fields or a superseded state are dropped here.
-    fn take(&mut self, token: u64, gen: u64) -> Option<(EfmPllState, Vec<i8>)> {
-        let mut hit = None;
-        while let Ok((t, g, state, out)) = self.done.try_recv() {
-            if hit.is_none() && t == token && g == gen {
-                hit = Some((state, out));
-            }
-        }
-        if hit.is_some() {
-            self.commits += 1;
-        } else {
-            self.fallbacks += 1;
-        }
-        hit
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Decoder
 // ---------------------------------------------------------------------------
@@ -369,6 +402,13 @@ enum AssembleOutcome {
     Eof,
     /// Window demodulated and assembled; `process()` has not run yet.
     Field(AssembledField),
+}
+
+enum DecodeOne {
+    NeedData(u64),
+    Eof,
+    #[allow(dead_code)]
+    Field(Field, Option<f64>, f64),
 }
 
 /// A field whose window is demodulated and assembled but not processed.
@@ -389,6 +429,9 @@ struct AssembledField {
     /// When the assembly began, so `finish_field` can close the per-field
     /// timing window across the call boundary.
     assemble_start: std::time::Instant,
+    /// The window was cut short by EOF (`demod_read` tail read): a valid field
+    /// can still decode, but an invalid one is the end of input.
+    truncated: bool,
 }
 
 
@@ -433,6 +476,7 @@ unsafe fn stream_copy(src: *const u8, dst: *mut u8, n: usize) {
 /// Per-field wall-clock accumulation for the LD_TIMING breakdown (temporary
 /// instrumentation; nanos per phase, set by decode_field/decode).
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 struct DbgTiming {
     demod: u64,
     asm_: u64,
@@ -519,10 +563,13 @@ pub(crate) static PF_WORK_NANOS: std::sync::atomic::AtomicU64 =
 struct PendingPrefetch {
     /// The MTF the blocks were demodulated with (the cache memo).
     mtf: f64,
+    /// Video-filter generation the blocks were demodulated with.
+    filter_gen: u64,
     recv: std::sync::mpsc::Receiver<Vec<(u64, BlockDecode)>>,
 }
 
 #[derive(Default)]
+#[allow(dead_code)]
 struct DbgMeta {
     dod: u64,
     vits: u64,
@@ -554,6 +601,342 @@ fn demod_batch(
     blocks.iter().map(|b| b.0).zip(out).collect()
 }
 
+/// The chroma-DG output correction a field job applied (or would apply) at
+/// dispatch time. Mirrors 8.0's `chroma_dg_output_key`: the servo estimates
+/// plus the AGC's `vsync_ire` and the VITS white-level gain.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct ChromaDgKey {
+    slope: f64,
+    phase: f64,
+    vsync_ire: f64,
+    luma_gain: f64,
+}
+
+impl ChromaDgKey {
+    fn active(self) -> bool {
+        self.slope != 0.0 || self.phase != 0.0 || self.luma_gain != 1.0
+    }
+}
+
+/// Absolute history index a speculative field reads its dispatch snapshot
+/// from, clamped to `reset_index` after an AGC/deemp hard reset and rejected
+/// when it predates the bounded ring's oldest entry.
+fn snapshot_lookup_index(
+    field_idx: usize,
+    history_base: usize,
+    lead: usize,
+    reset_index: usize,
+) -> Option<usize> {
+    let idx = field_idx.checked_sub(lead + 1)?.max(reset_index);
+    (idx >= history_base).then_some(idx)
+}
+
+/// 8.0's tolerant MTF speculation check: stale jobs within the 2T servo
+/// dead-band are accepted, wider drift is rejected and decoded inline.
+fn mtf_within_speculation_tolerance(dispatched: f64, current: f64, tolerance: f64) -> bool {
+    (dispatched - current).abs() <= tolerance
+}
+
+/// Block-quantized demodulation window numbers `(predicted, true)` for 8.0's
+/// `window-mismatch` check: `readloc // blocksize` of both starts.
+fn window_blocks(start: f64, predicted: f64, blockcut: usize, blocklen: usize) -> (u64, u64) {
+    let readloc = |v: f64| -> u64 { ((v - blockcut as f64) as i64).max(0) as u64 };
+    let blocklen = blocklen.max(1) as u64;
+    (readloc(predicted) / blocklen, readloc(start) / blocklen)
+}
+
+/// 8.0 `_accept_job`'s `window-mismatch` detail string.
+fn window_mismatch_text(predicted_block: u64, true_block: u64) -> String {
+    format!(
+        "predicted window block {predicted_block}, true {true_block} (delta {:+})",
+        predicted_block as i64 - true_block as i64
+    )
+}
+
+/// Reference field-job dispatcher used for the opening in-order pipeline
+/// window, before the worker/main timing settles into the steady-state
+/// alternate-rebase pattern modelled by `ReferenceWindowModel`.
+struct EarlyWindowEngine {
+    depth: usize,
+    cur_start: f64,
+    cur_parity: bool,
+    parity_t: f64,
+    parity_f: f64,
+    next_dispatch: usize,
+    next_take: usize,
+    rebase_seq: usize,
+    est_start: HashMap<usize, f64>,
+    nxt_by_seq: HashMap<usize, (f64, bool)>,
+    predictions: HashMap<usize, f64>,
+}
+
+impl EarlyWindowEngine {
+    fn new(start: f64, next_is_first: bool, parity_t: f64, parity_f: f64, depth: usize) -> Self {
+        Self {
+            depth,
+            cur_start: start,
+            cur_parity: next_is_first,
+            parity_t,
+            parity_f,
+            next_dispatch: 0,
+            next_take: 0,
+            rebase_seq: 0,
+            est_start: HashMap::new(),
+            nxt_by_seq: HashMap::new(),
+            predictions: HashMap::new(),
+        }
+    }
+
+    fn parity_len(&self, parity: bool) -> f64 {
+        if parity { self.parity_t } else { self.parity_f }
+    }
+
+    fn set_parity_len(&mut self, parity: bool, value: f64) {
+        if parity { self.parity_t = value } else { self.parity_f = value }
+    }
+
+    fn dispatch_one(&mut self) {
+        let seq = self.next_dispatch;
+        let start = self.est_start.remove(&seq).unwrap_or(self.cur_start);
+        self.predictions.insert(seq, start);
+        let parity = self.cur_parity;
+        self.cur_start = start + self.parity_len(parity);
+        self.cur_parity = !parity;
+        self.next_dispatch = seq + 1;
+    }
+
+    fn fill(&mut self) {
+        while self.next_dispatch.saturating_sub(self.next_take) < self.depth {
+            self.dispatch_one();
+        }
+    }
+
+    fn observe_length(&mut self, seq: usize) {
+        let Some(&end) = self.nxt_by_seq.get(&seq) else { return };
+        let Some(&begin) = seq.checked_sub(1).and_then(|s| self.nxt_by_seq.get(&s)) else {
+            return;
+        };
+        let parity = end.1;
+        let old = self.parity_len(parity);
+        self.set_parity_len(parity, 0.75 * old + 0.25 * (end.0 - begin.0));
+    }
+
+    fn complete(&mut self, seq: usize, true_next: f64, is_first: bool, predicted: f64) {
+        let nxt = true_next + (predicted - predicted.floor());
+        if seq + 1 >= self.next_dispatch {
+            self.est_start.insert(seq + 1, nxt);
+        }
+        self.nxt_by_seq.insert(seq, (nxt, is_first));
+        self.observe_length(seq);
+        self.observe_length(seq + 1);
+        if seq >= 32 {
+            self.nxt_by_seq.remove(&(seq - 32));
+        }
+        if seq >= self.rebase_seq {
+            let steps = self.next_dispatch as isize - (seq as isize + 1);
+            if steps >= 0 {
+                let mut base = nxt;
+                let parity = !is_first;
+                let pair = self.parity_t + self.parity_f;
+                base += (steps / 2) as f64 * pair;
+                if steps % 2 != 0 {
+                    base += self.parity_len(parity);
+                }
+                self.cur_start = base;
+                self.rebase_seq = seq;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WindowHistoryEntry {
+    start: f64,
+    parity_t: f64,
+    parity_f: f64,
+}
+
+/// Deterministic model of 8.0's field-job start prediction used to decide
+/// `window-mismatch` rejections in the serial decoder. The opening pipeline
+/// follows `EarlyWindowEngine`; after that the observed steady-state pattern
+/// rebases on an even sequence about five fields back and extrapolates with
+/// the parity-length EWMA. A field that would land in another window block
+/// is rejected by the reference and must decode inline with current
+/// parameters instead of a stale dispatch snapshot.
+struct ReferenceWindowModel {
+    active: bool,
+    next_seq: usize,
+    parity0: bool,
+    default_parity_t: f64,
+    default_parity_f: f64,
+    depth: usize,
+    parity_t: f64,
+    parity_f: f64,
+    early: Option<EarlyWindowEngine>,
+    hist: VecDeque<WindowHistoryEntry>,
+    hist_base: usize,
+    pending_prediction: Option<f64>,
+}
+
+const WINDOW_EARLY_FIELDS: usize = 63;
+const WINDOW_HISTORY_CAP: usize = 32;
+
+impl ReferenceWindowModel {
+    fn new(parity_t: f64, parity_f: f64, depth: usize) -> Self {
+        Self {
+            active: false,
+            next_seq: 0,
+            parity0: false,
+            default_parity_t: parity_t,
+            default_parity_f: parity_f,
+            depth,
+            parity_t,
+            parity_f,
+            early: None,
+            hist: VecDeque::new(),
+            hist_base: 0,
+            pending_prediction: None,
+        }
+    }
+
+    fn reset(&mut self, start: f64, next_is_first: bool) {
+        self.active = true;
+        self.next_seq = 0;
+        self.parity0 = next_is_first;
+        self.parity_t = self.default_parity_t;
+        self.parity_f = self.default_parity_f;
+        self.hist.clear();
+        self.hist_base = 0;
+        self.pending_prediction = None;
+        let mut early = EarlyWindowEngine::new(
+            start,
+            next_is_first,
+            self.default_parity_t,
+            self.default_parity_f,
+            self.depth,
+        );
+        early.next_take = 1;
+        early.fill();
+        self.early = Some(early);
+    }
+
+    fn history(&self, seq: usize) -> Option<&WindowHistoryEntry> {
+        seq.checked_sub(self.hist_base).and_then(|i| self.hist.get(i))
+    }
+
+    fn steady_prediction(&self, seq: usize) -> Option<f64> {
+        let rebase = if seq % 2 == 0 {
+            seq.saturating_sub(6)
+        } else {
+            seq.saturating_sub(5)
+        };
+        let anchor = self.history(rebase + 1)?.start;
+        let ewma = self.history(rebase)?;
+        let mut predicted = anchor;
+        for k in rebase + 1..seq {
+            let parity = self.parity0 ^ (k % 2 == 1);
+            predicted += if parity { ewma.parity_t } else { ewma.parity_f };
+        }
+        Some(predicted)
+    }
+
+    fn begin_field(&mut self, true_start: f64) -> f64 {
+        let seq = self.next_seq;
+        let predicted = if seq < WINDOW_EARLY_FIELDS {
+            self.early
+                .as_ref()
+                .and_then(|e| e.predictions.get(&seq).copied())
+                .unwrap_or(true_start)
+        } else {
+            self.steady_prediction(seq).unwrap_or(true_start)
+        };
+        self.pending_prediction = Some(predicted);
+        predicted
+    }
+
+    fn cancel_field(&mut self) {
+        self.pending_prediction = None;
+    }
+
+    fn finish_field(&mut self, true_start: f64, true_next: f64, is_first: bool) {
+        let seq = self.next_seq;
+        let predicted = self.pending_prediction.take().unwrap_or(true_start);
+        if seq < WINDOW_EARLY_FIELDS {
+            if let Some(early) = self.early.as_mut() {
+                early.complete(seq, true_next, is_first, predicted);
+                if seq + 1 < WINDOW_EARLY_FIELDS {
+                    early.next_take = seq + 2;
+                    early.fill();
+                } else {
+                    self.early = None;
+                }
+            }
+        }
+        let duration = true_next - true_start;
+        if is_first {
+            self.parity_t = 0.75 * self.parity_t + 0.25 * duration;
+        } else {
+            self.parity_f = 0.75 * self.parity_f + 0.25 * duration;
+        }
+        while self.hist.len() >= WINDOW_HISTORY_CAP {
+            self.hist.pop_front();
+            self.hist_base += 1;
+        }
+        self.hist.push_back(WindowHistoryEntry {
+            start: true_start,
+            parity_t: self.parity_t,
+            parity_f: self.parity_f,
+        });
+        self.next_seq += 1;
+    }
+}
+
+/// Choose the chroma DG correction a field is written with. `dispatched` is
+/// the key of the speculative job (None when the correction was not active at
+/// dispatch, i.e. 8.0's `chroma_dg_applied = None`). In tolerant mode a stale
+/// correction is kept while the current key stays within
+/// `DG_SPECULATION_TOLERANCE` dead-bands and matches exactly in vsync and luma
+/// gain; otherwise the current correction is applied from the raw picture.
+fn select_chroma_dg(
+    dispatched: Option<ChromaDgKey>,
+    current: ChromaDgKey,
+    tolerant: bool,
+) -> ChromaDgKey {
+    let Some(applied) = dispatched else {
+        return current;
+    };
+    if !tolerant || !applied.active() || applied == current {
+        return current;
+    }
+    let slope_tol =
+        calibrate::DG_SPECULATION_TOLERANCE * calibrate::DG_SLOPE_DEADBAND;
+    let phase_tol =
+        calibrate::DG_SPECULATION_TOLERANCE * calibrate::DG_PHASE_DEADBAND;
+    let close_enough = applied.vsync_ire == current.vsync_ire
+        && applied.luma_gain == current.luma_gain
+        && (applied.slope - current.slope).abs() <= slope_tol
+        && (applied.phase - current.phase).abs() <= phase_tol;
+    if close_enough {
+        applied
+    } else {
+        current
+    }
+}
+
+/// Parameter snapshot carried by a field job at dispatch. 8.0's tolerant
+/// speculative engine accepts a stale worker result when the MTF drift is
+/// within `0.10 * gain / 6.0`; inverse-MTF and video-EQ changes are tolerated
+/// unconditionally, and chroma DG uses its own dead-band rule.
+#[derive(Clone)]
+struct SpeculationSnapshot {
+    dg: ChromaDgKey,
+    mtf_level: f64,
+    imtf_strength: f64,
+    video_eq_auto: Option<Vec<(f64, f64)>>,
+    spec: Arc<DecoderSpec>,
+    filter_gen: u64,
+}
+
 pub struct Decoder {
     spec: Arc<DecoderSpec>,
     dbg: DbgTiming,
@@ -564,6 +947,9 @@ pub struct Decoder {
     fieldinfo: Vec<FieldInfoEntry>,
     /// The last valid field, used as the previous field of the next decode.
     prevfield: Option<PrevField>,
+    /// The field two commits back (Python's `fieldstack[2]`), used for the
+    /// previous-frame-dependent NTSC line-19 metrics.
+    fieldstack_prev2: Option<PrevField>,
     /// `fieldstack[0]`: the last field that finished decoding (cleared by
     /// nothing). The redo path of `readfield` passes this one as the previous
     /// field, so an AGC/MTF rewind re-decodes against the last *committed*
@@ -573,20 +959,15 @@ pub struct Decoder {
     fieldstack_prev: Option<PrevField>,
     /// Line codes of the last decoded *first* field, for VBI frame decoding.
     firstfield_linecode: Option<Vec<Option<i64>>>,
+    /// (medianBurstIRE as written, inverse-MTF strength) per committed field,
+    /// for the `capture_notes` chroma-correction summary.
+    chroma_record: Vec<(Option<f64>, f64)>,
     lastvalidfield: [Option<WriteableField>; 2],
     /// (fields_written, readloc) of the last written field, for the analog
     /// audio A/V-sync offset (port of `LDdecode.lastFieldWritten`).
     last_written: Option<(f64, u64)>,
-    /// EFM PLL, carried across fields (the EFM track is continuous).
-    efm_pll: EfmPll,
-    /// Helper thread running the EFM PLL ahead of writeout.
-    pll_spec: PllSpec,
-    /// Bumped on every PLL state advance (inline or committed), so an in-flight
-    /// speculation can tell whether the state it started from is still live.
-    pll_gen: u64,
-    /// Token of the speculation spawned for the field being decoded right now
-    /// (0 = none). Copied into that field's `WriteableField`.
-    pll_token: u64,
+    /// EFM demodulator, carried across fields (the EFM track is continuous).
+    efm_pll: EfmDemod,
     /// Vits metrics computed in the decode loop for the current field, reused
     /// by buildmetadata (wSNR/bPSNR don't depend on the previous field).
     cached_vits: Option<vits::VitsOutcome>,
@@ -607,17 +988,26 @@ pub struct Decoder {
     clv_frame_num: Option<i64>,
     lead_in: bool,
     lead_out: bool,
+    leadout_run: u32,
+    leadout_hit: bool,
     bw_ratios: Vec<f64>,
     mtf_level: f64,
-    /// Port of Python's DemodCache: demodulated blocks keyed by block number.
-    /// A block is demodulated once with the then-current MTF and reused even
-    /// as the MTF drifts, until a redo flushes the whole cache (Python's
-    /// `flush_demod` on forceredo). `demod_cache_order` tracks first-insertion
-    /// order so the cache can be FIFO-pruned to Python's `cachesize` (256).
-    /// Blocks are stored behind an `Arc` (like Python's shared cache views) so
+    /// Port of 8.0's DemodBlockCache: demodulated blocks keyed by block
+    /// number for the current (MTF, inverse-MTF, video-EQ) parameter set.
+    /// Changing MTF or rebuilding the video filters clears the cache, like
+    /// the reference's parameter-keyed eviction and flush. `demod_cache_order`
+    /// tracks insertion order so the cache can be FIFO-pruned to the
+    /// reference's `cachesize` (256). Blocks are stored behind an `Arc` so
     /// hits and field assembly don't deep-copy ~1.3 MB per block.
     demod_cache: HashMap<u64, (f64, Arc<BlockDecode>)>,
     demod_cache_order: VecDeque<u64>,
+    /// Raw MTF level the cached blocks were demodulated at (DemodBlockCache
+    /// keys entries by MTF in 8.0 and evicts entries from another level).
+    demod_cache_mtf: Option<u64>,
+    /// Video-filter generation of the cached blocks (`spec.filters` content).
+    demod_cache_filter_gen: u64,
+    /// Incremented whenever `apply_video_params` rebuilds the video filters.
+    filter_gen: u64,
     /// Optional dedicated thread pool for the background prefetch demod
     /// (LD_PF_POOL threads). When unset, prefetch runs on the global rayon
     /// pool and the main thread's later `par_iter` stages (downscale,
@@ -646,17 +1036,62 @@ pub struct Decoder {
     /// field is demodulated with a level that lags our serial loop by one
     /// check step: the field decoded at iteration k uses the level from
     /// iteration k-2. Redos always use the fresh level.
+    #[allow(dead_code)]
     mtf_hist: VecDeque<f64>,
     pending_prefetch: Option<PendingPrefetch>,
     metadata: Option<MetadataFieldState>,
     output_lines: usize,
     bytes_per_field: f64,
     readlen: usize,
+    readlen_first: usize,
     /// Analog audio output rate in Hz (0 disables .pcm output; negative means
     /// HSYNC-locked, matching ld-decode's `--ntsc_audio_rate`).
     analog_audio_freq: f64,
     /// Whether to produce EFM (.efm) output.
     digital_audio: bool,
+    /// Confidence-packed `.efm` bytes (--efm_conf on, or LDDECODE_EFM_EMITCONF).
+    efm_conf_packed: bool,
+    /// 8.0 calibration servos and pools.
+    calib: calibrate::CalibState,
+    /// Opt-in tolerant speculation (--tolerant-speculation with -t > 1):
+    /// fields in flight when a tracking trim is adopted keep the correction
+    /// snapshotted at dispatch when it is within the speculation tolerances.
+    tolerant_speculation: bool,
+    /// Deterministic stand-in for the field-job engine's in-flight depth:
+    /// how many future fields already carry the pre-adoption parameter
+    /// snapshot. Zero unless tolerant speculation is enabled.
+    speculation_lead: usize,
+    /// Bounded ring of parameter snapshots after each committed field, so a
+    /// speculative field can recover the snapshot it was dispatched under
+    /// (`lead + 1` fields back). Only the most recent `lead + 2` entries are
+    /// kept, so old filter banks are not pinned forever.
+    spec_history: VecDeque<SpeculationSnapshot>,
+    /// Absolute field index of `spec_history.front()`.
+    spec_history_base: usize,
+    /// History index before which in-flight snapshots were discarded by an
+    /// AGC/deemp hard pipeline reset or the pipeline-warm transition.
+    spec_reset_index: usize,
+    /// Reference field-job start predictor for window-mismatch rejections.
+    reference_window: ReferenceWindowModel,
+    /// Restart the window predictor at the next field after an engine reset.
+    window_reset_pending: bool,
+    /// Parity of the last committed valid field, used to seed engine resets.
+    last_field_first: Option<bool>,
+    /// 8.0 `use_field_jobs`: whole-field speculative jobs are enabled (-t > 1
+    /// without --demod-threads-only).
+    field_jobs_enabled: bool,
+    /// The reference's job engine exists from the pipeline-warm commit on
+    /// (`_job_engine is not None`); only then are speculation events logged.
+    job_engine_active: bool,
+    /// Consecutive speculative rejects since the last accepted job or engine
+    /// reset; 3 in a row trigger a `resync` (8.0 `_job_rejects`).
+    job_rejects: u32,
+    /// Exact decode adopted a tracking trim that applies from the next field
+    /// on: this field still commits, then in-flight work is discarded (8.0
+    /// `_discard_ahead`).
+    discard_ahead: bool,
+    /// `speculation_log` rows logged since the last `take_speculation_rows`.
+    spec_rows: Vec<SpeculationRow>,
 }
 
 
@@ -666,7 +1101,12 @@ impl Decoder {
     /// Opening the device is done eagerly so a host without OpenCL fails at
     /// start-up with a reason instead of decoding half a disc on one path and
     /// the rest on the other.
+    #[allow(unreachable_code)]
     pub fn enable_gpu(&mut self, exact: bool, f64: bool) -> Result<String, String> {
+        let _ = (exact, f64);
+        return Err(
+            "GPU demodulation is not yet ported to ld-decode 8.0 (the demodulator kernel and filter bank changed); run without --gpu".to_string(),
+        );
         let spec = &self.spec;
         let dspec = DemodSpecRef::with_plans(spec.freq, spec.freq_half, spec.freq_hz, spec.blocklen, &spec.filters, &self.levels);
         let dev = if exact {
@@ -693,12 +1133,55 @@ impl Decoder {
     pub fn new(spec: Arc<DecoderSpec>, fdoffset: u64) -> Self {
         let output_lines = spec.output_lines();
         let bytes_per_field = spec.bytes_per_field() as f64;
-        let linelen = spec.linelen;
-        let readlen = if spec.sys.pal { linelen * 400 } else { ((linelen * 350) / 16384) * 16384 };
-        // Read before `spec` moves into the struct: the EFM PLL clocks at the
-        // input rate.
-        let sample_rate_hz = spec.freq_hz;
+        let readlen = spec.readlen();
+        let readlen_first = spec.readlen_first();
+        let efm_pll = EfmDemod::new(&spec);
+        // Resolve --efm_conf / LDDECODE_EFM_EMITCONF the way decoder.py does
+        // for TBC output (auto and off both leave the plain .efm).
+        let mut conf_mode = spec.efm_conf;
+        match std::env::var("LDDECODE_EFM_EMITCONF").as_deref() {
+            Ok("1") => conf_mode = EfmConfMode::On,
+            Ok("0") => conf_mode = EfmConfMode::Off,
+            _ => {}
+        }
+        let efm_conf_packed = if spec.output_cvbs {
+            if conf_mode == EfmConfMode::Off {
+                tracing::warn!(
+                    "CVBS .efm output always carries confidence (the EFM extension format defines the byte layout); ignoring --efm_conf off"
+                );
+            }
+            true
+        } else {
+            conf_mode == EfmConfMode::On
+        };
         let levels = CalibLevels::defaults(spec.sys);
+        let spec_for_calib = Arc::clone(&spec);
+        // 8.0 only uses whole-field speculative jobs when numthreads > 1.
+        // Tolerant matching is opt-in (--tolerant-speculation): without it,
+        // and with --exact-speculation or --demod-threads-only, fields decode
+        // inline with current parameters (the earlier default decode path).
+        let tolerant_speculation = spec_for_calib.tolerant_speculation
+            && !spec_for_calib.exact_speculation
+            && !spec_for_calib.demod_threads_only
+            && crate::demod_threads() > 1;
+        // The reference engine's observed steady-state in-flight window at
+        // -t N is roughly N/2 - 1 fields (dispatcher read latency leaves the
+        // 2N+4-deep queue mostly drained). Use that as the deterministic
+        // lookahead of the serial model.
+        let speculation_lead = if tolerant_speculation {
+            (crate::demod_threads() / 2).saturating_sub(1).max(1)
+        } else {
+            0
+        };
+        let window_parity_t =
+            spec_for_calib.linelen as f64 * spec_for_calib.sys_field_lines[0] as f64;
+        let window_parity_f =
+            spec_for_calib.linelen as f64 * spec_for_calib.sys_field_lines[1] as f64;
+        let window_depth = crate::demod_threads() * 2 + 4;
+        // 8.0 `use_field_jobs`: whole-field speculative jobs exist with more
+        // than one thread and block demodulation left in the worker processes
+        // (--demod-threads-only keeps it on threads instead).
+        let field_jobs_enabled = crate::demod_threads() > 1 && !spec_for_calib.demod_threads_only;
         Self {
             spec,
             dbg: DbgTiming {
@@ -728,16 +1211,14 @@ impl Decoder {
             fields_written: 0,
             fieldinfo: Vec::new(),
             prevfield: None,
+            fieldstack_prev2: None,
             fieldstack_prev: None,
             firstfield_linecode: None,
+            chroma_record: Vec::new(),
             lastvalidfield: [None, None],
             last_written: None,
-            efm_pll: EfmPll::new(sample_rate_hz),
-            // Under LD_DUMP_PLL the reference debug stream comes straight from
-            // the inline call, so keep speculation out of that path entirely.
-            pll_spec: PllSpec::new(std::env::var_os("LD_DUMP_PLL").is_some()),
-            pll_gen: 0,
-            pll_token: 0,
+            efm_pll,
+            efm_conf_packed,
             cached_vits: None,
             black_ire: 0.0,
             frame_number: None,
@@ -749,10 +1230,15 @@ impl Decoder {
             clv_frame_num: None,
             lead_in: false,
             lead_out: false,
+            leadout_run: 0,
+            leadout_hit: false,
             bw_ratios: Vec::new(),
             mtf_level: 1.0,
             demod_cache: HashMap::new(),
             demod_cache_order: VecDeque::new(),
+            demod_cache_mtf: None,
+            demod_cache_filter_gen: 0,
+            filter_gen: 0,
             // Dedicated prefetch pool: default mirrors the global pool's size
             // (so `-j` keeps meaning the total parallelism); `LD_PF_POOL=0`
             // falls back to the global pool, any other value overrides.
@@ -805,8 +1291,27 @@ impl Decoder {
             output_lines,
             bytes_per_field,
             readlen,
+            readlen_first,
             analog_audio_freq: 44100.0,
             digital_audio: true,
+            calib: calibrate::CalibState::new(&spec_for_calib),
+            tolerant_speculation,
+            speculation_lead,
+            spec_history: VecDeque::new(),
+            spec_history_base: 0,
+            spec_reset_index: 0,
+            reference_window: ReferenceWindowModel::new(
+                window_parity_t,
+                window_parity_f,
+                window_depth,
+            ),
+            window_reset_pending: false,
+            last_field_first: None,
+            field_jobs_enabled,
+            job_engine_active: false,
+            job_rejects: 0,
+            discard_ahead: false,
+            spec_rows: Vec::new(),
         }
     }
 
@@ -818,6 +1323,16 @@ impl Decoder {
     /// Enable/disable EFM output.
     pub fn set_digital_audio(&mut self, enabled: bool) {
         self.digital_audio = enabled;
+    }
+
+    /// Run the selected EFM demodulator and apply confidence packing when on.
+    fn process_efm(&mut self, raw: &[i16]) -> Vec<i8> {
+        let t = self.efm_pll.process(raw);
+        if self.efm_conf_packed {
+            pack_t_conf(&t, self.efm_pll.conf_view())
+        } else {
+            t
+        }
     }
 
     /// Port of the `lastfieldwritten` analog-audio A/V sync offset: how far
@@ -846,12 +1361,6 @@ impl Decoder {
         } else {
             -audsamp_offset * (1.0 / self.analog_audio_freq)
         };
-        if let Some(p) = std::env::var_os("LD_DUMP_AUDIO") {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-                let _ = writeln!(f, "# AO startloc={} readloc={} lw=({}, {}) rfspf={} read_gap={} field_number={} linecount={} spl={} audsamp_count={} audsamp_offset={} out={}", field.data.startloc, field.readloc, last_count, last_loc, rf_samples_per_field, read_gap, field_number, linecount, samples_per_line, audsamp_count, audsamp_offset, out);
-            }
-        }
         out
     }
 
@@ -873,6 +1382,209 @@ impl Decoder {
     /// Decode fields from the window `data` (absolute samples starting at
     /// `data_start`). Returns (earliest input offset no longer needed, fields
     /// produced). `final_chunk` marks the true end of input.
+    fn set_fdoffset_abs(&mut self, v: f64) {
+        let fl = v.floor();
+        self.fdoffset = fl as u64;
+        self.fdoffset_frac = v - fl;
+    }
+
+    /// Snapshot a speculative field is dispatched under: the parameter state
+    /// `lead + 1` fields back, or the current state when there is no in-flight
+    /// job (serial/exact mode) or the MTF drifted past the speculation
+    /// tolerance (the reference rejects that stale job and decodes inline).
+    fn speculative_snapshot(&self) -> Option<SpeculationSnapshot> {
+        let field_idx = self.spec_history_base + self.spec_history.len();
+        let idx = snapshot_lookup_index(
+            field_idx,
+            self.spec_history_base,
+            self.speculation_lead,
+            self.spec_reset_index,
+        )?;
+        let snap = self.spec_history.get(idx - self.spec_history_base)?;
+        if !mtf_within_speculation_tolerance(
+            snap.mtf_level,
+            self.mtf_level,
+            self.calib.mtf_servo_deadband,
+        ) {
+            return None;
+        }
+        Some(snap.clone())
+    }
+
+    fn push_spec_history(&mut self, snap: SpeculationSnapshot) {
+        let cap = self.speculation_lead + 2;
+        self.spec_history.push_back(snap);
+        while self.spec_history.len() > cap {
+            self.spec_history.pop_front();
+            self.spec_history_base += 1;
+        }
+    }
+
+    /// A speculative field was skipped or failed before commit: drop its
+    /// pending prediction and restart the window predictor from truth once
+    /// the chain advances again.
+    fn cancel_reference_window(&mut self) {
+        if self.reference_window.active {
+            self.reference_window.cancel_field();
+            self.window_reset_pending = true;
+        }
+    }
+
+    /// 8.0 `_log_speculation`: a DEBUG line plus a `speculation_log` row keyed
+    /// to the field about to be committed (`fields_written`, `int(fdoffset)`).
+    fn log_speculation(&mut self, reason: &'static str, detail: String) {
+        let field_id = self.fields_written;
+        let file_loc = self.fdoffset;
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
+        tracing::debug!("speculation {reason} at field {field_id} (loc {file_loc}){suffix}");
+        self.spec_rows.push(SpeculationRow {
+            field_id,
+            file_loc,
+            reason,
+            detail,
+        });
+    }
+
+    /// A speculative job was rejected: log it and count it toward 8.0's
+    /// 3-consecutive-reject `resync`, which pauses the engine so the next
+    /// field resets the window model from truth.
+    fn reject_speculation(&mut self, reason: &'static str, detail: String) {
+        self.log_speculation(reason, detail);
+        self.job_rejects += 1;
+        if self.job_rejects >= 3 {
+            self.log_speculation(
+                "resync",
+                "3 consecutive rejects - restarting speculation from the committed chain"
+                    .to_string(),
+            );
+            self.window_reset_pending = true;
+        }
+    }
+
+    /// 8.0 `_flush_pipeline` for the job engine: exact mode and AGC/deemp
+    /// moves discard everything in flight (`flush`); tolerant mode hands the
+    /// new level to future jobs (`params-adopted`).
+    fn flush_speculation(&mut self) {
+        if !self.job_engine_active {
+            return;
+        }
+        if !self.tolerant_speculation || self.calib.last_spec_hard_reset {
+            let detail = format!(
+                "decoder parameters changed (mtf now {:.4}) - discarding all in-flight speculation",
+                self.mtf_level
+            );
+            self.log_speculation("flush", detail);
+            self.window_reset_pending = true;
+        } else {
+            let detail = format!(
+                "mtf now {:.4} - keeping in-flight speculation (tolerant mode)",
+                self.mtf_level
+            );
+            self.log_speculation("params-adopted", detail);
+        }
+    }
+
+    /// 8.0 `_adopt_from_next_field`: an exact decode discards the fields
+    /// decoded ahead under the old tracking trim once this field commits.
+    pub(crate) fn adopt_from_next_field(&mut self) {
+        if !self.tolerant_speculation {
+            self.discard_ahead = true;
+        }
+    }
+
+    /// `speculation_log` rows logged since the last call, in log order.
+    pub fn take_speculation_rows(&mut self) -> Vec<SpeculationRow> {
+        std::mem::take(&mut self.spec_rows)
+    }
+
+    /// Decode one field at `start`.
+    fn decode_one(
+        &mut self,
+        data: &[f32],
+        data_start: u64,
+        final_chunk: bool,
+        start: f64,
+        prevfield: Option<PrevField>,
+        independent: bool,
+        wide: bool,
+        decode_spec: Option<&SpeculationSnapshot>,
+    ) -> Result<DecodeOne> {
+        let (mtf_level, spec, filter_gen, imtf_strength, video_eq_auto) = match decode_spec {
+            Some(s) => (
+                s.mtf_level,
+                Arc::clone(&s.spec),
+                s.filter_gen,
+                s.imtf_strength,
+                s.video_eq_auto.clone(),
+            ),
+            None => (
+                self.mtf_level,
+                Arc::clone(&self.spec),
+                self.filter_gen,
+                self.calib.imtf_strength,
+                self.calib.video_eq_auto.clone(),
+            ),
+        };
+        let assembled = self.assemble_field(
+            data,
+            data_start,
+            final_chunk,
+            start,
+            prevfield,
+            false,
+            mtf_level,
+            wide,
+            spec,
+            filter_gen,
+        )?;
+        match assembled {
+            AssembleOutcome::NeedData(n) => Ok(DecodeOne::NeedData(n)),
+            AssembleOutcome::Eof => Ok(DecodeOne::Eof),
+            AssembleOutcome::Field(a) => {
+                let start2 = a.start;
+                let truncated = a.truncated;
+                let (mut field, offset) = self.finish_field(a, imtf_strength, video_eq_auto)?;
+                if !field.valid && truncated {
+                    return Ok(DecodeOne::Eof);
+                }
+                if independent {
+                    field.trust_window = true;
+                }
+                Ok(DecodeOne::Field(field, offset, start2))
+            }
+        }
+    }
+
+    /// Stage 2: video downscale, per-field metrics and VITS servo measures.
+    fn stage2(
+        &mut self,
+        field: &mut Field,
+        decode_spec: Option<&SpeculationSnapshot>,
+    ) -> Result<(vits::VitsOutcome, calibrate::VitsMeasures)> {
+        let audio_offset = self.audio_offset(field, self.last_written);
+        field.downscale(
+            self.output_lines,
+            self.spec.sys_outlinelen,
+            0,
+            true,
+            self.analog_audio_freq,
+            audio_offset,
+            &self.side_pool,
+            None,
+        )?;
+        let stage_spec = decode_spec.map(|s| s.spec.as_ref()).unwrap_or(&self.spec);
+        let metrics = vits::compute_vits_metrics(stage_spec, field, None);
+        let measures = self.stage2_measures(field);
+        Ok((metrics, measures))
+    }
+
+    /// Decode fields from the window `data` (absolute samples starting at
+    /// `data_start`). Returns (earliest input offset no longer needed, fields
+    /// produced). `final_chunk` marks the true end of input.
     pub fn decode(
         &mut self,
         data: &[f32],
@@ -880,333 +1592,559 @@ impl Decoder {
         final_chunk: bool,
     ) -> Result<(u64, Vec<WriteableField>)> {
         let mut output: Vec<WriteableField> = Vec::new();
+        let mut warmup_ended = "field limit reached";
 
-        let mut done = false;
-        let mut adjusted = false;
-        let mut redo: Option<f64> = None;
-        let mut f: Option<Field> = None;
-        let mut picture: Option<LumaOutput> = None;
-
-        let mut t_iter = std::time::Instant::now();
-        let mut t_down: u64 = 0;
-        let mut t_vits: u64 = 0;
-        let mut t_meta: u64 = 0;
-        let mut t_out: u64 = 0;
-        while !done {
-            t_iter = std::time::Instant::now();
-            let redo_flag = redo.is_some();
-            // Python starts the next field's decode thread *before* the
-            // current field's checkMTF runs, so the MTF applied to a field
-            // lags our serial loop by one check step (iteration k uses the
-            // level from iteration k-2). Redos always use the fresh level.
-            let mtf_level = if redo_flag {
-                self.mtf_level
+        // Reference decoder.py gates the warm-up on `fields_written == 0 and
+        // not deemp_calibrated`; with --no_auto_chroma or an explicit
+        // --deemp_strength the servo starts calibrated, so no warm-up runs
+        // and the first fields are written with the user's parameters.
+        let entry: calibrate::PendingEntry = if (!self.calib.warmup_done && !self.calib.deemp_calibrated)
+            || self.calib.warmup_run.is_some()
+        {
+            let mut run = if let Some(r) = self.calib.warmup_run.take() {
+                r
             } else {
-                *self.mtf_hist.front().unwrap_or(&self.mtf_level)
-            };
-            let (start, prevfield) = if let Some(redo_loc) = redo {
-                (redo_loc, self.fieldstack_prev.clone())
-            } else {
-                (self.fdoffset_abs(), self.prevfield.clone())
-            };
-            let outcome = self.assemble_field(
-                data,
-                data_start,
-                final_chunk,
-                start,
-                prevfield,
-                redo_flag,
-                mtf_level,
-            )?;
-
-            let (mut field, offset) = match outcome {
-                AssembleOutcome::NeedData(needed) => return Ok((needed, output)),
-                AssembleOutcome::Eof => (None, None),
-                AssembleOutcome::Field(assembled) => {
-                    let (f, o) = self.finish_field(assembled)?;
-                    (Some(f), o)
-                }
-            };
-
-            if redo_flag {
-                // Only one redo, no matter what.
-                done = true;
-                redo = None;
-            }
-
-            // Process the previous run.
-            if field.is_some() {
-                // Python's `getpulses` recalibrates the *shared* RFDecode
-                // params in place, so a no-pulses retry (lead-in junk) leaves
-                // the recalibrated ire0 visible to every later field. Rust's
-                // Field owns a working copy, so mirror the update back to the
-                // decoder here; otherwise each new read window restarts from
-                // the default levels and the lead-in lock diverges from the
-                // reference (extra "skip one second" steps, later first
-                // field, different AGC calibration).
-                if let Some(f) = field.as_ref() {
-                    self.levels = f.levels;
-                }
-                let off = offset.unwrap_or(0.0);
-                self.advance_fdoffset(off);
-            }
-
-            // Mirror Python's `prevfield = f if (f and f.valid) else None`:
-            // an invalid or absent field must clear the previous-field hint,
-            // otherwise `get_line0` keeps voting with a stale `line0loc_prev`
-            // (computed from a valid field far behind the current junk
-            // window) and the resulting negative nextfieldoffset rewinds the
-            // decode into an endless re-grind of the same junk region.
-            if field.as_ref().is_none_or(|f| !f.valid) {
-                self.prevfield = None;
-            }
-
-            if let Some(field) = field.as_mut() {
-                if field.valid {
-                    // Track the VBI frame number on every valid field so `--seek`
-                    // can find a target frame while discarding output.
-                    self.update_frame_number(field);
-
-                    // Downscaling is time consuming, but there is no decode
-                    // thread to overlap it with in this serial port.
-                    let t_d0 = std::time::Instant::now();
-                    let audio_offset = self.audio_offset(field, self.last_written);
-                    // The EFM slice bounds and the PLL state are both final now,
-                    // ~9 ms before writeout consumes them, so run the PLL here on
-                    // the helper thread. `pll_token` ties the result to *this*
-                    // field: it is set from the spawn (or cleared to 0 when there
-                    // is nothing to speculate about) in every iteration, and the
-                    // writeout below only accepts a result whose token and state
-                    // generation both still match.
-                    self.pll_token = 0;
-                    let mut efm_pre: Option<Arc<Vec<i16>>> = None;
-                    if self.digital_audio && !self.pll_spec.disabled {
-                        if let Some((s, e)) = field.efm_slice_bounds() {
-                            let input = Arc::new(field.data.efm[s..e].to_vec());
-                            self.pll_token =
-                                self.pll_spec
-                                    .submit(self.pll_gen, self.efm_pll.state(), input.clone());
-                            efm_pre = Some(input);
-                        }
-                    }
-                    let luma = field.downscale(
-                        self.output_lines,
-                        self.spec.sys_outlinelen,
-                        0,
-                        true,
-                        self.analog_audio_freq,
-                        audio_offset,
-                        &self.side_pool,
-                        efm_pre.as_ref().map(|v| v.as_slice()),
-                    )?;
-                    // downscale(final_=true) already encoded the luma into
-                    // field.dspicture with the same levels; reuse it instead of
-                    // recomputing the identical 1M-sample conversion.
-                    picture = Some(LumaOutput::Encoded(Arc::new(field.dspicture.clone())));
-                    self.metadata = Some(MetadataFieldState {
-                        out_scale: field.out_scale,
-                        outlinecount: field.outlinecount,
-                    });
-
-                    t_down += t_d0.elapsed().as_nanos() as u64;
-                    let t_v0 = std::time::Instant::now();
-                    let metrics = vits::compute_vits_metrics(&self.spec, field, None);
-                    // Cache for buildmetadata: wSNR/bPSNR don't depend on the
-                    // previous field, so the second call in buildmetadata is a
-                    // pure duplicate for this field.
-                    self.cached_vits = Some(metrics.clone());
-                    if let Some(p) = std::env::var_os("LD_DUMP_BWRATIO") {
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-                            let _ = writeln!(f, "{} {:.17} {:.17} {:?} {:?}", self.fields_written, metrics.black_to_white_rf_ratio.unwrap_or(-1.0), self.mtf_level, metrics.white_rf_level, metrics.black_line_rf_level);
-                        }
-                    }
-                    if let Some(ratio) = metrics.black_to_white_rf_ratio {
-                        // Python only records the ratio on the first pass (it
-                        // runs inside `if ... and adjusted is False`); the
-                        // redo pass would otherwise double-count the same
-                        // field and skew the MTF calibration.
-                        if !adjusted {
-                            let keep = if self.is_clv { 900 } else { 30 };
-                            self.bw_ratios.push(ratio);
-                            if self.bw_ratios.len() > keep {
-                                self.bw_ratios.drain(..self.bw_ratios.len() - keep);
-                            }
-                            if let Some(p) = std::env::var_os("LD_DUMP_ISCLV") {
-                                use std::io::Write;
-                                if let Ok(mut f) = std::fs::OpenOptions::new()
-                                    .create(true)
-                                    .append(true)
-                                    .open(&p)
-                                {
-                                    let _ = writeln!(
-                                        f,
-                                        "fw={} is_clv={} keep={} rl={} lc={:?}",
-                                        self.fields_written,
-                                        self.is_clv,
-                                        keep,
-                                        self.fdoffset_abs(),
-                                        field.linecode
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    redo = if !self.check_mtf() {
-                        // Python: `redo = self.fdoffset - offset`, then every
-                        // redo test (`if redo:`, `if adjusted is False and
-                        // redo:`) is a truthiness test — a target of 0.0 is
-                        // FALSY, so a redo of the very first field (fdoffset
-                        // == offset == 0) is silently cancelled and the field
-                        // is written with its first-pass content. Replicating
-                        // that here; Option::Some(0.0) would be truthy.
-                        py_falsy_redo(self.fdoffset_abs() - offset.unwrap_or(0.0))
+                // Decode the entry field (skipping invalid fields).
+                let mut field;
+                let offset;
+                let mut start;
+                loop {
+                    start = self.fdoffset_abs();
+                    let (prev, independent) = if self.calib.pipeline_warm {
+                        (None, true)
                     } else {
-                        None
+                        (self.prevfield.clone(), false)
                     };
-
-                    t_vits += t_v0.elapsed().as_nanos() as u64;
-                    let t_v1 = std::time::Instant::now();
-
-                    // Perform AGC changes on first fields only to prevent luma
-                    // mismatch intra-field.
-                    if self.spec.use_agc && field.is_first_field() && field.sync_confidence > 80 {
-                        let (sync_hz, ire0_hz, ire100_hz) = field::detect_levels(field);
-
-                        let actual_white_ire = self.levels.hztoire(ire100_hz);
-                        let sync_ire_diff =
-                            (self.levels.hztoire(sync_hz) - self.levels.vsync_ire).abs();
-                        let whitediff =
-                            (self.levels.hztoire(ire100_hz) - actual_white_ire).abs();
-                        let ire0_diff = self.levels.hztoire(ire0_hz).abs();
-
-                        let acceptable_diff = if self.fields_written > 0 { 2.0 } else { 0.5 };
-
-                        if whitediff.max(ire0_diff).max(sync_ire_diff) > acceptable_diff {
-
-                            let hz_ire = (ire100_hz - ire0_hz) / 100.0;
-                            let vsync_ire = (sync_hz - ire0_hz) / hz_ire;
-
-                            if vsync_ire > -20.0 {
-                                tracing::warn!(
-                                    "At field #{}, Auto-level detection malfunction (vsync IRE computed at {}, nominal ~= -40), possible disk skipping",
-                                    self.fieldinfo.len(),
-                                    vsync_ire
-                                );
-                            } else {
-                                let redo_to = self.fdoffset_abs() - offset.unwrap_or(0.0);
-                                if std::env::var_os("LD_TRACE_AGC").is_some() {
-                                    crate::teeprintln!("AGC f#{} fdoffset={} offset={} redo_to={} ire0={:.3} hz_ire={:.3} vsync_ire={:.3}", self.fieldinfo.len(), self.fdoffset_abs(), offset.unwrap_or(0.0), redo_to, ire0_hz, hz_ire, vsync_ire);
-                                }
-                                // Same Python truthiness rule as the checkMTF
-                                // redo above: a 0.0 target (first field) is
-                                // falsy and cancels the redo.
-                                redo = py_falsy_redo(redo_to);
-                                self.levels.ire0 = ire0_hz;
-                                self.levels.hz_ire = hz_ire;
-                                self.levels.vsync_ire = vsync_ire;
-                                // `detectLevels` divides float32 medians by a
-                                // float64 `adj`, so the values it returns are
-                                // float64 and the Python scalars become plain
-                                // float64 again (not the float32 np scalars
-                                // installed by the sync recalibration).
-                                self.levels.prec = crate::spec::LEVELS_F64;
+                    let wide = prev.is_none() && !independent;
+                    match self.decode_one(data, data_start, final_chunk, start, prev, independent, wide, None)? {
+                        DecodeOne::NeedData(n) => return Ok((n, output)),
+                        DecodeOne::Eof => return Ok((self.fdoffset, output)),
+                        DecodeOne::Field(f, o, _) => {
+                            if !f.valid {
+                                let adv = o.unwrap_or(0.0);
+                                self.set_fdoffset_abs(start + adv);
+                                self.prevfield = None;
+                                continue;
                             }
-                        }
-                    }
-
-                    t_vits += t_v1.elapsed().as_nanos() as u64;
-
-                    if !adjusted && redo.is_some() {
-                        adjusted = true;
-                        let r = redo.unwrap();
-                        self.fdoffset = r.floor() as u64;
-                        self.fdoffset_frac = r - r.floor();
-                    } else {
-                        done = true;
-                        let fieldlength =
-                            (field.linelocs[self.output_lines] - field.linelocs[0])
-                                / field.inlinelen as f64;
-                        if field.sync_confidence < 50
-                            && !inrange(
-                                fieldlength,
-                                self.output_lines as f64 - 2.0,
-                                self.output_lines as f64 + 2.0,
-                            )
-                        {
-                            tracing::warn!(
-                                "Possible player skip detected - check output (field length {} lines)",
-                                fieldlength
-                            );
+                            field = f;
+                            offset = o;
+                            break;
                         }
                     }
                 }
-            }
+                let adv = offset.unwrap_or(0.0);
+                self.set_fdoffset_abs(start + adv);
+                let (metrics, measures) = self.stage2(&mut field, None)?;
+                let mtf0 = self.mtf_level;
+                let strength0 = self.calib.imtf_strength;
+                let veq0 = self.calib.video_eq_auto.clone();
+                let pos = start + adv;
+                let prev = Some(field.to_prevfield_clone());
+                let min_fields = (self.spec.calibration_frames as usize) * 2;
+                let budget_left = if min_fields > 0 {
+                    min_fields + calibrate::WARMUP_MAX_FIELDS
+                } else {
+                    40
+                };
+                if self.calib.warmup_min_fields > 0 {
+                    tracing::info!(
+                        "Calibration pass: decoding at least {} frames ahead to settle the decoder's calibration before the first frame is written",
+                        self.calib.warmup_min_fields / 2
+                    );
+                }
+                calibrate::WarmupRun {
+                    entry: calibrate::PendingEntry {
+                        field,
+                        metrics,
+                        measures,
+                        start,
+                        offset: adv,
+                        redos: 0,
+                        force_redo: false,
+                        independent: false,
+                        dispatched_dg: None,
+                    },
+                    prev,
+                    pos,
+                    stable: 0,
+                    seen: 0,
+                    budget_left,
+                    agc_moved: false,
+                    mtf0,
+                    strength0,
+                    veq0,
+                }
+            };
 
-            // Advance the MTF history. A redo re-decodes with the fresh level
-            // and resets the history so the next field (whose thread Python
-            // launches with the current level) also uses it; otherwise the
-            // normal one-step lag continues.
-            if redo_flag {
-                self.mtf_hist = VecDeque::from([self.mtf_level, self.mtf_level]);
+            loop {
+                if run.budget_left == 0 {
+                    break;
+                }
+                if self.warmup_should_stop(run.stable, run.seen) {
+                    warmup_ended = "settled";
+                    break;
+                }
+                run.budget_left -= 1;
+                let prev = run.prev.clone();
+                let start = run.pos;
+                let (p2, indep) = if self.calib.pipeline_warm {
+                    (None, true)
+                } else {
+                    (prev, false)
+                };
+                let wide = p2.is_none() && !indep;
+                match self.decode_one(data, data_start, final_chunk, start, p2, indep, wide, None)? {
+                    DecodeOne::NeedData(_) => {
+                        self.calib.warmup_run = Some(run);
+                        return Ok((data_start, output));
+                    }
+                    DecodeOne::Eof => {
+                        warmup_ended = "end of input";
+                        break;
+                    }
+                    DecodeOne::Field(mut nf, off, _) => {
+                        let adv = off.unwrap_or(0.0);
+                        run.pos += adv;
+                        if !nf.valid {
+                            continue;
+                        }
+                        let (metrics, measures) = self.stage2(&mut nf, None)?;
+                        self.warmup_field_step(
+                            &mut nf,
+                            &metrics,
+                            &measures,
+                            &mut run.stable,
+                            &mut run.seen,
+                            if self.is_clv { 900 } else { 30 },
+                            &mut run.agc_moved,
+                        );
+                        run.prev = Some(nf.to_prevfield());
+                    }
+                }
+            }
+            self.finish_warmup();
+            let full_pass = self.calib.warmup_min_fields > 0;
+            let veq = match self.calib.video_eq_auto.as_deref() {
+                None => "none".to_string(),
+                Some(list) => {
+                    let parts: Vec<String> = list
+                        .iter()
+                        .filter(|(_, db)| *db != 0.0)
+                        .map(|(f, db)| format!("{:.2}MHz:{:+.2}dB", f / 1.0e6, db))
+                        .collect();
+                    if parts.is_empty() {
+                        "flat".to_string()
+                    } else {
+                        parts.join(" ")
+                    }
+                }
+            };
+            let dg = if self.calib.chroma_dg_slope == 0.0 {
+                "off".to_string()
             } else {
-                self.mtf_hist.pop_front();
-                self.mtf_hist.push_back(self.mtf_level);
+                format!("{:+.5}/IRE", self.calib.chroma_dg_slope)
+            };
+            tracing::info!(
+                "{} {} after {:.1} frames - MTF level {:.3}, chroma strength {:.3}, video EQ {}, chroma DG {}",
+                if full_pass { "Calibration pass:" } else { "Calibrating..." },
+                warmup_ended,
+                run.seen as f64 / 2.0,
+                self.mtf_level,
+                self.calib.imtf_strength,
+                veq,
+                dg
+            );
+            let changed = run.agc_moved
+                || self.calib.imtf_strength != run.strength0
+                || self.mtf_level != run.mtf0
+                || self.calib.video_eq_auto != run.veq0;
+            let mut entry = run.entry;
+            entry.force_redo = changed;
+            self.calib.warmup_done = true;
+            entry
+        } else {
+            // Normal chain advance (anchored until the pipeline is warm).
+            loop {
+                let start = self.fdoffset_abs();
+                let (prev, independent) = if self.calib.pipeline_warm {
+                    (None, true)
+                } else {
+                    (self.prevfield.clone(), false)
+                };
+                let wide = prev.is_none() && !independent;
+                // Reference field-job mode: after the pipeline-warm commit the
+                // job engine exists and every field is a speculative job whose
+                // block-quantized window is checked against the true chain
+                // start (8.0 `_accept_job`). The deterministic window model
+                // stands in for the threaded dispatcher; a mismatch is the
+                // reference's `window-mismatch` reject (logged in the exact
+                // DB schema's `speculation_log`), and only the tolerant opt-in
+                // actually consumes a stale dispatch snapshot.
+                let mut window_mismatch = false;
+                if self.job_engine_active && independent {
+                    if self.window_reset_pending || !self.reference_window.active {
+                        let next_is_first = match self.last_field_first {
+                            Some(first) => !first,
+                            None => true,
+                        };
+                        self.reference_window.reset(start, next_is_first);
+                        self.window_reset_pending = false;
+                        self.job_rejects = 0;
+                    }
+                    let predicted = self.reference_window.begin_field(start);
+                    let (predicted_block, true_block) = window_blocks(
+                        start,
+                        predicted,
+                        self.spec.blockcut,
+                        self.spec.blocklen,
+                    );
+                    if predicted_block != true_block {
+                        window_mismatch = true;
+                        self.reject_speculation(
+                            "window-mismatch",
+                            window_mismatch_text(predicted_block, true_block),
+                        );
+                    }
+                }
+                let mut decode_spec = if self.tolerant_speculation
+                    && self.job_engine_active
+                    && independent
+                    && !window_mismatch
+                {
+                    self.speculative_snapshot()
+                } else {
+                    None
+                };
+                match self.decode_one(
+                    data,
+                    data_start,
+                    final_chunk,
+                    start,
+                    prev,
+                    independent,
+                    wide,
+                    decode_spec.as_ref(),
+                )? {
+                    DecodeOne::NeedData(n) => return Ok((n, output)),
+                    DecodeOne::Eof => return Ok((self.fdoffset, output)),
+                    DecodeOne::Field(mut f, o, _) => {
+                        let adv = o.unwrap_or(0.0);
+                        if !f.valid {
+                            if self.job_engine_active && independent && !window_mismatch {
+                                self.reject_speculation(
+                                    "invalid-field",
+                                    "worker could not decode a field here".to_string(),
+                                );
+                            }
+                            self.cancel_reference_window();
+                            self.set_fdoffset_abs(start + adv);
+                            self.prevfield = None;
+                            continue;
+                        }
+                        if independent {
+                            let mut problems: Vec<String> = Vec::new();
+                            let ok = if let Some(pf) = self.prevfield.as_ref() {
+                                let prev_end = pf.readloc as f64
+                                    + pf.linelocs
+                                        .get(pf.linecount)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                // 8.0 `_accept_job`'s `chain-validation` detail.
+                                if f.sync_confidence < 50 {
+                                    problems.push(format!("sync_conf {}", f.sync_confidence));
+                                }
+                                if pf.is_first_field == f.is_first_field() {
+                                    problems.push("parity repeat".to_string());
+                                }
+                                match f.line0loc {
+                                    None => problems.push("no line 0".to_string()),
+                                    Some(l0) => {
+                                        let delta = ((f.readloc as f64 + l0) - prev_end)
+                                            / self.spec.linelen as f64;
+                                        if delta.abs() > 2.0 {
+                                            problems.push(format!("line 0 off by {delta:+.1} lines"));
+                                        }
+                                    }
+                                }
+                                problems.is_empty()
+                            } else {
+                                true
+                            };
+                            if !ok {
+                                if self.job_engine_active && !window_mismatch {
+                                    let detail = if problems.is_empty() {
+                                        "unknown".to_string()
+                                    } else {
+                                        problems.join(", ")
+                                    };
+                                    self.reject_speculation("chain-validation", detail);
+                                }
+                                let pf = self.prevfield.clone();
+                                let wide = pf.is_none();
+                                decode_spec = None;
+                                match self.decode_one(data, data_start, final_chunk, start, pf, false, wide, None)? {
+                                    DecodeOne::NeedData(n) => return Ok((n, output)),
+                                    DecodeOne::Eof => return Ok((self.fdoffset, output)),
+                                    DecodeOne::Field(f2, o2, _) => {
+                                        let adv2 = o2.unwrap_or(0.0);
+                                        if !f2.valid {
+                                            self.cancel_reference_window();
+                                            self.set_fdoffset_abs(start + adv2);
+                                            self.prevfield = None;
+                                            continue;
+                                        }
+                                        f = f2;
+                                    }
+                                }
+                            } else if !window_mismatch {
+                                // 8.0 `_readfield_jobs`: only an accepted job
+                                // clears the consecutive-reject counter (a
+                                // window-mismatch reject decodes inline too,
+                                // but is not an acceptance).
+                                self.job_rejects = 0;
+                            }
+                        }
+                        self.set_fdoffset_abs(start + adv);
+                        let (metrics, measures) = self.stage2(&mut f, decode_spec.as_ref())?;
+                        let entry = calibrate::PendingEntry {
+                            field: f,
+                            metrics,
+                            measures,
+                            start,
+                            offset: adv,
+                            redos: 0,
+                            force_redo: false,
+                            independent,
+                            dispatched_dg: decode_spec.as_ref().map(|s| s.dg),
+                        };
+                        self.calib.servo_pos = entry.start + entry.offset;
+                        break entry;
+                    }
+                }
             }
-
-            if field.is_none() && offset.is_none() {
-                // EOF, probably.
-                return Ok((self.fdoffset, output));
-            }
-
-            f = field;
-        }
-
-        let Some(mut field) = f else {
-            return Ok((self.fdoffset, output));
         };
-        if !field.valid {
-            return Ok((self.fdoffset, output));
+
+        // Calibration + bounded redos.
+        let mut entry = entry;
+        // 8.0 `_commit_entry` starts with `_discard_ahead = False`: only a
+        // tracking trim adopted on this field discards the fields ahead.
+        self.discard_ahead = false;
+        let mut redos = entry.redos;
+        self.calib.servo_pos = entry.start + entry.offset;
+        loop {
+            let force = entry.force_redo;
+            let calibrated = if force {
+                false
+            } else {
+                self.calibrate_field(&entry.field, &entry.metrics, &entry.measures, redos)
+            };
+            if self.calib.last_spec_hard_reset {
+                self.spec_reset_index = self.spec_history_base + self.spec_history.len();
+                self.window_reset_pending = true;
+            }
+            let redo = force || calibrated;
+            entry.force_redo = false;
+            if redos >= 2 || !redo {
+                if redos == 0 {
+                    self.calib.fields_since_redo += 1;
+                }
+                break;
+            }
+            redos += 1;
+            entry.redos = redos;
+            // 8.0 `_commit_entry` calls `_flush_pipeline()` on every redo: an
+            // exact decode discards the fields decoded ahead under the old
+            // parameters, a tolerant one keeps them unless AGC/deemp moved.
+            self.flush_speculation();
+            // Redo jobs decode inline with current parameters and have no
+            // stale dispatched DG correction to preserve.
+            entry.dispatched_dg = None;
+            self.calib.fields_since_redo = 0;
+            self.join_pending_prefetch();
+            self.demod_cache.clear();
+            self.demod_cache_order.clear();
+            let redo_prev_orig = self.fieldstack_prev.clone();
+            let redo_wide = redo_prev_orig.is_none();
+            let redo_prev = if entry.independent { None } else { redo_prev_orig };
+            match self.decode_one(data, data_start, final_chunk, entry.start, redo_prev, entry.independent, redo_wide, None)? {
+                DecodeOne::NeedData(n) => return Ok((n, output)),
+                DecodeOne::Eof => return Ok((self.fdoffset, output)),
+                DecodeOne::Field(mut f2, o2, _) => {
+                    if !f2.valid || o2.is_none() {
+                        tracing::warn!(
+                            "Field could not be re-decoded after parameter adjustment - skipping"
+                        );
+                        self.cancel_reference_window();
+                        let skip = if o2.is_some() { o2.unwrap_or(0.0) } else { self.spec.linelen as f64 * 200.0 };
+                        self.set_fdoffset_abs(entry.start + skip);
+                        self.fieldstack_prev = None;
+                        self.last_field_first = None;
+                        return Ok((self.fdoffset, output));
+                    }
+                    let adv = o2.unwrap_or(0.0);
+                    self.set_fdoffset_abs(entry.start + adv);
+                    self.calib.servo_pos = entry.start + adv;
+                    let (m2, ms2) = self.stage2(&mut f2, None)?;
+                    entry.field = f2;
+                    entry.offset = adv;
+                    entry.metrics = m2;
+                    entry.measures = ms2;
+                }
+            }
         }
+
+        // 8.0 `_commit_entry`: an exact decode that adopted a tracking trim on
+        // this field discards what was decoded ahead and restarts the chain
+        // just past it (fdoffset already stands at the field's end).
+        if self.discard_ahead {
+            self.discard_ahead = false;
+            self.flush_speculation();
+        }
+        let dispatched_dg = entry.dispatched_dg;
+        let mut field = entry.field;
+        let field_first = field.is_first_field();
+        if self.job_engine_active && self.reference_window.active && !self.window_reset_pending {
+            self.reference_window
+                .finish_field(entry.start, entry.start + entry.offset, field_first);
+        }
+        self.last_field_first = Some(field_first);
+        let fieldlength = if field.linelocs.len() > self.output_lines && field.inlinelen > 0 {
+            (field.linelocs[self.output_lines] - field.linelocs[0]) / field.inlinelen as f64
+        } else {
+            0.0
+        };
+        if field.sync_confidence < 50
+            && !inrange(
+                fieldlength,
+                self.output_lines as f64 - 2.0,
+                self.output_lines as f64 + 2.0,
+            )
+        {
+            tracing::warn!(
+                "WARNING: Possible player skip detected - check output"
+            );
+        }
+
+        // Pipeline warm gate (one-way). Seed the speculation history at the
+        // transition: jobs before this point were not field jobs, so warm
+        // fields must not read a pre-engine snapshot.
+        if !self.calib.pipeline_warm {
+            let warm = self.calib.deemp_calibrated
+                && self.fields_written >= 2
+                && self.calib.fields_since_redo >= 5
+                && (self.bw_ratios.len() >= 10 || self.fields_written >= 60);
+            if warm {
+                self.spec_reset_index = self.spec_history_base + self.spec_history.len();
+                self.window_reset_pending = true;
+                // 8.0 `_start_job_engine()`: the job engine is created at this
+                // commit (dirty), so the next field is its first job.
+                if self.field_jobs_enabled {
+                    self.job_engine_active = true;
+                }
+            }
+            self.calib.pipeline_warm = warm;
+        }
+
+        self.cached_vits = Some(entry.metrics);
+        self.metadata = Some(MetadataFieldState {
+            out_scale: field.out_scale,
+            outlinecount: field.outlinecount,
+        });
 
         // Only write a FirstField first.
         if self.fieldinfo.is_empty() && !field.is_first_field() {
-            // Python sets `prevfield = f` here too (bottom of the decode loop)
-            // and returns without running buildmetadata, so the next field
-            // sees the post-getLine0 confidence (no syncconf min yet).
-            self.prevfield = Some(field.to_prevfield());
+            let cur = field.to_prevfield();
+            self.fieldstack_prev2 = self.prevfield.replace(cur);
             self.fieldstack_prev = self.prevfield.clone();
             return Ok((self.fdoffset, output));
         }
 
-        let t_m0 = std::time::Instant::now();
         let (fi, need_filler) = self.buildmetadata(&mut field)?;
-        // Python's `prevfield` is the live field object, so the next field
-        // reads sync_confidence AFTER compute_syncconf has min'd it with the
-        // line-spacing score. Snapshot here, post-buildmetadata, to match.
-        self.prevfield = Some(field.to_prevfield());
+        // Chroma DG is applied to the raw picture at write time. A field
+        // decoded by a speculative job carries the key it was corrected under
+        // at dispatch (lead + 1 fields back); 8.0's default tolerant mode
+        // keeps that correction on a dead-band trim, while exact mode and
+        // serial decode always use the current key.
+        let current_dg = ChromaDgKey {
+            slope: self.calib.chroma_dg_slope,
+            phase: self.calib.chroma_dg_phase,
+            vsync_ire: self.levels.vsync_ire,
+            luma_gain: 1.0,
+        };
+        let write_dg = select_chroma_dg(
+            dispatched_dg,
+            current_dg,
+            self.tolerant_speculation,
+        );
+        if self.tolerant_speculation {
+            self.push_spec_history(SpeculationSnapshot {
+                dg: current_dg,
+                mtf_level: self.mtf_level,
+                imtf_strength: self.calib.imtf_strength,
+                video_eq_auto: self.calib.video_eq_auto.clone(),
+                spec: Arc::clone(&self.spec),
+                filter_gen: self.filter_gen,
+            });
+        }
+        let (luma, cvbs) = if self.spec.output_cvbs {
+            let picture = Arc::new(field.dspicture.clone());
+            let ppoly = if self.spec.sys.pal {
+                Some(Arc::new(field.wow_ppoly()?))
+            } else {
+                None
+            };
+            let demod = if self.spec.sys.pal {
+                Some(Arc::new(field.data.video.demod.clone()))
+            } else {
+                None
+            };
+            let cf = CvbsField {
+                picture: Arc::clone(&picture),
+                demod,
+                ppoly,
+                inlinelen: field.inlinelen,
+                lineoffset: field.lineoffset,
+                is_first_field: field.is_first_field(),
+                out_scale: field.out_scale,
+                wow_smoothing: self.spec.wow_level_adjust_smoothing,
+                levels: self.levels.clone(),
+                output_zero: self.spec.sys_output_zero as f64,
+                outfreq: self.spec.sys_outfreq,
+                pal: self.spec.sys.pal,
+                dg_slope: self.calib.chroma_dg_slope,
+                dg_phase: self.calib.chroma_dg_phase,
+                luma_gain: 1.0,
+            };
+            (LumaOutput::Encoded(picture), Some(cf))
+        } else if write_dg.active() {
+            let corrected = chroma_dg::apply_output_picture(
+                &field.dspicture,
+                field.out_scale,
+                write_dg.vsync_ire,
+                self.spec.sys_output_zero as f64,
+                self.spec.sys_outfreq,
+                write_dg.slope,
+                write_dg.phase,
+                write_dg.luma_gain,
+            );
+            (LumaOutput::Encoded(Arc::new(corrected)), None)
+        } else {
+            (LumaOutput::Encoded(Arc::new(field.dspicture.clone())), None)
+        };
+        let cur = field.to_prevfield();
+        self.fieldstack_prev2 = self.prevfield.replace(cur);
         self.fieldstack_prev = self.prevfield.clone();
-        t_meta += t_m0.elapsed().as_nanos() as u64;
         let idx = usize::from(field.is_first_field());
-        let luma = picture.unwrap_or_else(|| LumaOutput::Encoded(Arc::new(Vec::new())));
         let mut wf = WriteableField::new(fi, luma);
         wf.audio = std::mem::take(&mut field.dsaudio);
         wf.efm_raw = std::mem::take(&mut field.efmout);
-        // Claim this field's speculative PLL run (0 when none was spawned).
-        wf.efm_token = self.pll_token;
-        self.pll_token = 0;
+        wf.efm_token = 0;
         wf.linelocs = field.linelocs.clone();
+        wf.decoded_imtf_strength = field.decoded_imtf_strength;
+        wf.cvbs = cvbs;
         self.lastvalidfield[idx] = Some(wf);
 
-        let t_o0 = std::time::Instant::now();
         if need_filler {
-            // Python writes the backfill pair only when the *other* slot is
-            // populated: `if self.lastvalidfield[not f.isFirstField] is not
-            // None:` wraps BOTH writeouts. On the first fields (other slot
-            // still None) it writes nothing and the skipped field is dropped
-            // entirely — writing `current` unconditionally here emitted a
-            // lead-in junk field the reference never produced.
             if self.lastvalidfield[1 - idx].is_some() {
                 if let Some(other) = self.lastvalidfield[1 - idx].clone() {
                     output.push(self.writeout(other)?);
@@ -1216,86 +2154,24 @@ impl Decoder {
                 }
             }
         } else if let Some(current) = self.lastvalidfield[idx].clone() {
-            // Mirror LDdecode: the A/V-sync offset is computed from the last
-            // written field, recorded before this write.
             self.last_written = Some((self.fields_written as f64, current.info.file_loc));
             output.push(self.writeout(current)?);
         }
-        t_out += t_o0.elapsed().as_nanos() as u64;
 
         if self.lead_out {
-            // Python's main loop stops the decode right after the field that
-            // completed a frame with two lead-out (0x80EEEE) Philips codes
-            // (`ldd.leadOut` in main.py), so nothing further is decoded or
-            // written. The current field is already in `output`.
             return Ok((self.fdoffset, output));
         }
-
         if std::env::var_os("LD_TIMING").is_some() {
-            let dbg = self.dbg;
-            let df_total =
-                dbg.demod + dbg.asm_ + dbg.phase2 + dbg.prefetch + dbg.pf_fold + dbg.proc + dbg.df_rest;
-            let t_iter_total = t_iter.elapsed().as_nanos() as u64;
-            let rest = t_iter_total
-                .saturating_sub(df_total + t_down + t_vits + t_meta + t_out);
-            let ms = |n: u64| n as f64 / 1e6;
-            let (dcalls, dns) = crate::decode::demodblock::demod_prof::snapshot();
-            let d_dcalls = dcalls.saturating_sub(self.dbg.demod_calls);
-            let d_dns = dns.saturating_sub(self.dbg.demod_cpu_ns);
-            self.dbg.demod_calls = dcalls;
-            self.dbg.demod_cpu_ns = dns;
             crate::teeprintln!(
-                "TIMING fw={} decf_total={:.2} demod={:.2} asm={:.2} asmI={:.2} asmE={:.2} phase2={:.2} prefetch={:.2} pffold={:.2} proc={:.2} dfrest={:.2} down={:.2} vits={:.2} meta={:.2} metaD={:.2} metaV={:.2} out={:.2} rest={:.2} iter={:.2} minb={} pfblk={} dcalls={} dcpu={:.1} pfcopy={:.2} dfres={:.2} dfplan={:.2} dfnew={:.2} pfspan={:.2} pfwork={:.2} mtfpow={:.2} mtfmiss={}",
+                "TIMING fw={} phase2={:.2} proc={:.2} down={:.2} vits={:.2} meta={:.2} out=0.00 rest=0.00 iter=0.00",
                 self.fields_written,
-                ms(df_total),
-                ms(dbg.demod),
-                ms(dbg.asm_),
-                ms(dbg.asm_insert),
-                ms(dbg.asm_extend),
-                ms(dbg.phase2),
-                ms(dbg.prefetch),
-                ms(dbg.pf_fold),
-                ms(dbg.proc),
-                ms(dbg.df_rest),
-                ms(t_down),
-                ms(t_vits),
-                ms(t_meta),
-                ms(dbg.meta_dod),
-                ms(dbg.meta_vits),
-                ms(t_out),
-                ms(rest),
-                ms(t_iter_total),
-                self.dbg.missing_blocks,
-                self.dbg.pf_blocks,
-                d_dcalls,
-                d_dns as f64 / 1e6,
-                ms(self.dbg.pf_copy),
-                ms(self.dbg.df_resolve),
-                ms(self.dbg.df_plan),
-                ms(self.dbg.df_new),
-                PF_SPAN_NANOS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
-                PF_WORK_NANOS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
-                MTF_POW_NANOS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
-                MTF_POW_MISSES.swap(0, std::sync::atomic::Ordering::Relaxed),
+                self.dbg.phase2 as f64 / 1e6,
+                self.dbg.proc as f64 / 1e6,
+                0.0,
+                0.0,
+                0.0
             );
-            if crate::decode::demodblock::demod_prof::enabled() {
-                let d = crate::decode::demodblock::stage_deltas();
-                let mut parts = String::new();
-                for (i, name) in crate::decode::demodblock::demod_prof::STAGE_NAMES
-                    .iter()
-                    .enumerate()
-                {
-                    parts.push_str(&format!("{}={:.2} ", name, d[i] as f64 / 1e6));
-                }
-                crate::teeprintln!(
-                    "DEMODTIME fw={} {}total={:.2}",
-                    self.fields_written,
-                    parts,
-                    d.iter().sum::<u64>() as f64 / 1e6
-                );
-            }
         }
-
         Ok((self.fdoffset, output))
     }
 
@@ -1327,6 +2203,17 @@ impl Decoder {
         }
     }
 
+    /// Wait for an in-flight background prefetch and throw its results away.
+    /// The worker's inputs/results are not needed after a redo flush or at
+    /// shutdown, but the thread must finish before this decoder (and the FFT
+    /// plan cache it uses) can go away. Without this, a detached prefetch
+    /// could still be demodulating when the process tears down C++ statics.
+    fn join_pending_prefetch(&mut self) {
+        if let Some(p) = self.pending_prefetch.take() {
+            let _ = p.recv.recv();
+        }
+    }
+
     /// Fold the previous field's background prefetch results into the cache.
     /// Called at the top of every `decode_field`, before the redo flush and
     /// before any window lookup, so the cache is always in the state the
@@ -1336,13 +2223,16 @@ impl Decoder {
         let Some(p) = self.pending_prefetch.take() else {
             return;
         };
+        let same_params = self.demod_cache_filter_gen == p.filter_gen
+            && self.demod_cache_mtf == Some(p.mtf.to_bits());
         match p.recv.recv() {
-            Ok(results) => {
+            Ok(results) if same_params => {
                 for (bnum, bd) in results {
                     self.cache_insert(bnum, p.mtf, bd);
                 }
                 self.prune_cache();
             }
+            Ok(_) => {}
             Err(_) => {
                 // The worker panicked; the blocks are simply not cached and
                 // get demodulated on demand like any other miss.
@@ -1352,6 +2242,7 @@ impl Decoder {
 
     /// Demodulate and process one field starting at absolute sample offset
     /// `start`.
+    #[allow(unused_assignments)]
     fn assemble_field(
         &mut self,
         data: &[f32],
@@ -1361,7 +2252,11 @@ impl Decoder {
         prevfield: Option<PrevField>,
         redo: bool,
         mtf_level: f64,
+        wide: bool,
+        spec: Arc<DecoderSpec>,
+        filter_gen: u64,
     ) -> Result<AssembleOutcome> {
+        let readlen = if wide { self.readlen_first } else { self.readlen };
         let t_df0 = std::time::Instant::now();
         self.dbg.pf_fold = 0;
         let t_fold0 = std::time::Instant::now();
@@ -1369,12 +2264,24 @@ impl Decoder {
         self.dbg.pf_fold = t_fold0.elapsed().as_nanos() as u64;
         // Owned Arc so the `&mut self` cache methods below don't fight this
         // borrow; the refcount bump per field is negligible.
-        let spec = Arc::clone(&self.spec);
         if redo {
             // Python's `flush_demod` on forceredo: drop every cached demod so
             // the whole window is re-demodulated at the current MTF.
+            self.join_pending_prefetch();
             self.demod_cache.clear();
             self.demod_cache_order.clear();
+            self.demod_cache_mtf = None;
+        }
+        // 8.0's DemodBlockCache keys entries by (block, mtf, imtf, veq) and
+        // evicts entries from other parameter sets; the serial path
+        // recomputes them. A block demodulated with another MTF level or
+        // another video-filter generation must not be reused.
+        let mtf_key = mtf_level.to_bits();
+        if self.demod_cache_mtf != Some(mtf_key) || self.demod_cache_filter_gen != filter_gen {
+            self.demod_cache.clear();
+            self.demod_cache_order.clear();
+            self.demod_cache_mtf = Some(mtf_key);
+            self.demod_cache_filter_gen = filter_gen;
         }
 
         // Port of `decodefield`: `readloc` and `numblocks` use the LDdecode
@@ -1388,17 +2295,17 @@ impl Decoder {
         let blocksize = spec.blocksize as u64;
         let readloc = ((start - spec.blockcut as f64) as i64).max(0) as u64;
         let readloc_block = (readloc / blocklen) as usize;
-        let numblocks = (self.readlen as u64 / blocklen) + 2;
+        let numblocks = (readlen as u64 / blocklen) + 2;
         let begin = readloc_block as u64 * blocklen;
         if std::env::var_os("LD_DBG_ALL").is_some() {
             crate::teeprintln!("DBG start={:.1} fdoffset={} readloc={} readloc_block={} begin={} blocklen={} blocksize={} readlen={} data_start={} window_len={} final={}",
-                start, self.fdoffset, readloc, readloc_block, begin, spec.blocklen, spec.blocksize, self.readlen, data_start, data.len(), final_chunk);
+                start, self.fdoffset, readloc, readloc_block, begin, spec.blocklen, spec.blocksize, readlen, data_start, data.len(), final_chunk);
         }
         // DemodCache.read(begin, numblocks * blocklen): block b sits at
         // `b * blocksize` for b in [begin/blocksize, end/blocksize].
         let first_block = (begin / blocksize) as usize;
         let end = begin + numblocks as u64 * blocklen;
-        let numblocks_read = (end / blocksize) as usize - first_block + 1;
+        let mut numblocks_read = (end / blocksize) as usize - first_block + 1;
         let block_begin = first_block as u64 * blocksize;
 
         // The window must cover [block_begin, first_block+numblocks_read) in
@@ -1422,7 +2329,7 @@ impl Decoder {
             &spec.filters,
             &levels,
         );
-        let mtf = (mtf_level * spec.mtf_mult + spec.mtf_offset) * spec.dp_mtf_basemult;
+        let mtf = spec.scaled_mtf_level(mtf_level);
         if let Some(p) = std::env::var_os("LD_DUMP_MTF") {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
@@ -1449,6 +2356,7 @@ impl Decoder {
                 demod_raw: Vec::new(),
                 demod_05: Vec::new(),
                 demod_burst: Vec::new(),
+                demod_pilot: Vec::new(),
                 audio: [Vec::new(), Vec::new()],
                 efm: Vec::new(),
             },
@@ -1460,8 +2368,6 @@ impl Decoder {
             startloc: block_begin as u64,
         };
 
-        let mut reached_eof = false;
-
         // The first demod block's offset within the window. All blocks are
         // contiguous at `blocksize` stride from here, so a single range check
         // covers every block (the `needed_end` check above guarantees the
@@ -1470,7 +2376,7 @@ impl Decoder {
         if let Some(p) = std::env::var_os("LD_DUMP_WINDOW") {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-                let _ = writeln!(f, "# fw={} start={:.3} readloc={} begin={} end={} first_block={} numblocks_read={} blocklen={} blocksize={} readlen={} mtf={:.17}", self.fields_written, start, readloc, begin, end, first_block, numblocks_read, spec.blocklen, spec.blocksize, self.readlen, mtf);
+                let _ = writeln!(f, "# fw={} start={:.3} readloc={} begin={} end={} first_block={} numblocks_read={} blocklen={} blocksize={} readlen={} mtf={:.17}", self.fields_written, start, readloc, begin, end, first_block, numblocks_read, spec.blocklen, spec.blocksize, readlen, mtf);
             }
         }
         if std::env::var_os("LD_DBG_ALL").is_some() {
@@ -1484,30 +2390,36 @@ impl Decoder {
             // otherwise stall the decode loop).
             return Ok(AssembleOutcome::NeedData(block_begin));
         }
-        if first_in_window as usize + numblocks_read * spec.blocksize > data.len() {
-            // True end of input (the requested blocks extend past EOF), like
-            // the DemodCache returning None.
-            reached_eof = true;
+        // Near EOF the window can overhang the input while the field itself is
+        // whole. Port `_demod_read_tail`: keep the complete blocks that fit,
+        // and refuse the tail only when they cannot hold a field.
+        let truncated = first_in_window as usize + numblocks_read * spec.blocksize > data.len()
+            || (first_in_window as usize + (numblocks_read - 1) * spec.blocksize + spec.blocklen
+                > data.len());
+        if truncated {
+            let mut fit = 0usize;
+            while fit < numblocks_read {
+                let off = first_in_window as usize + fit * spec.blocksize;
+                if off + spec.blocklen > data.len() {
+                    break;
+                }
+                fit += 1;
+            }
+            if fit * spec.blocksize < spec.linelen * self.output_lines {
+                return Ok(AssembleOutcome::Eof);
+            }
+            numblocks_read = fit;
         }
 
-        if !reached_eof {
-            // Demodulate the blocks, reusing Python's DemodCache semantics: a
-            // block is demodulated once (with the then-current MTF) and then
-            // reused unconditionally until a redo flushes the whole cache. New
-            // blocks are demodulated at the current MTF.
+        {
+            // Demodulate the blocks. 8.0's DemodBlockCache keys entries by
+            // (block, mtf, imtf, veq) and evicts entries from other
+            // parameters; the serial path recomputes them. Cache entries
+            // from another MTF are cleared above, and video parameter changes
+            // invalidate through apply_video_params, so hits here are always
+            // for the current parameter set.
             let mut decoded: Vec<Option<Arc<BlockDecode>>> = Vec::with_capacity(numblocks_read);
             let mut window_mtfs: Vec<(u64, f64)> = Vec::with_capacity(numblocks_read);
-            // Python's DemodCache reuses a cached block UNCONDITIONALLY once
-            // it holds a demod: `doread`'s skip only tests `demod in
-            // blocks[b]` (plus request/waiting bookkeeping), never the stored
-            // MTF. The worker's `MTF_tolerance` (0.05) re-demod check fires
-            // only for blocks queued for another reason (new block, redo
-            // flush), so a block demodulated under an older MTF level is
-            // served as-is to later reads until a redo flushes the cache.
-            // Verified with LD_DUMP_CACHE on the ldf lead-in: reads at mtf 0.0
-            // reuse blocks 44..139 demodulated at mtf 1.0 with no re-demod
-            // event; re-demodulating them there shifts every lineloc and
-            // diverges from the reference.
             for i in 0..numblocks_read {
                 let bnum = first_block as u64 + i as u64;
                 if let Some((cached_mtf, cached)) = self.demod_cache.get(&bnum) {
@@ -1566,7 +2478,7 @@ impl Decoder {
                 mtf_pow
                     .get_or_init(|| {
                         if mtf != 0.0 {
-                            Some(compute_mtf_pow(&spec.filters.mtf, mtf))
+                            Some(spec.mtf_response_at(mtf))
                         } else {
                             None
                         }
@@ -1616,7 +2528,11 @@ impl Decoder {
             // at the old location (also used when there is nothing to prefetch).
             {
                 let t_pf0 = std::time::Instant::now();
-                let plan = self.prefetch_plan(data_start, data.len(), start);
+                let plan = if truncated {
+                    Vec::new()
+                } else {
+                    self.prefetch_plan(data_start, data.len(), start, readlen)
+                };
                 let prefetch: Vec<(u64, usize)> = plan
                     .into_iter()
                     .filter(|(bnum, _)| !self.demod_cache.contains_key(bnum))
@@ -1632,7 +2548,7 @@ impl Decoder {
                     let freq = spec.freq;
                     let freq_half = spec.freq_half;
                     let freq_hz = spec.freq_hz;
-                    let spec_arc = Arc::clone(&self.spec);
+                    let spec_arc = Arc::clone(&spec);
                     let levels = self.levels;
                     let t_pfc0 = std::time::Instant::now();
                     let inputs: Vec<(u64, Vec<f32>)> = prefetch
@@ -1697,7 +2613,7 @@ impl Decoder {
                             &spec_arc.filters,
                             &levels,
                         );
-                        let mtf_pow = mtf_pow_memo_get(&memo, &spec_arc.filters.mtf, f_mtf);
+                        let mtf_pow = mtf_pow_memo_get(&memo, &spec_arc, f_mtf);
                         let work_ns: Option<Arc<std::sync::atomic::AtomicU64>> =
                             t_span.map(|_| Arc::new(std::sync::atomic::AtomicU64::new(0)));
                         // Timeline phase 7: prologue done (spec built, MTF
@@ -1753,15 +2669,21 @@ impl Decoder {
                         let _ = tx.send(results);
                     };
                     if let Some(pool) = self.pf_pool.clone() {
-                        let p2 = Arc::clone(&pool);
-                        let runner = move || p2.install(worker);
-                        pool.spawn(runner)
+                        // `ThreadPool::spawn` runs the closure inside that
+                        // pool, so the `par_iter` in `demod_batch` already
+                        // dispatches onto the prefetch pool. Do not wrap it
+                        // in `Arc<ThreadPool>::install` from inside the job:
+                        // the captured pool Arc makes a reference cycle that
+                        // keeps the pool (and its worker) alive after the
+                        // decoder is dropped, past main's start of process
+                        // teardown.
+                        pool.spawn(worker)
                     } else {
                         rayon::spawn(worker)
                     }
-                    self.pending_prefetch = Some(PendingPrefetch { mtf, recv: rx });
+                    self.pending_prefetch = Some(PendingPrefetch { mtf, filter_gen, recv: rx });
                 } else {
-                    let pf_pow = mtf_pow_memo_get(&self.mtf_pow_memo, &spec.filters.mtf, mtf);
+                    let pf_pow = mtf_pow_memo_get(&self.mtf_pow_memo, &spec, mtf);
                     let batch: Vec<(u64, &[f32])> = prefetch
                         .iter()
                         .map(|&(bnum, off)| (bnum, &data[off..off + spec.blocklen]))
@@ -1796,6 +2718,7 @@ impl Decoder {
                     demod_raw: Vec::with_capacity(numblocks_read * per_block),
                     demod_05: Vec::with_capacity(numblocks_read * per_block),
                     demod_burst: Vec::with_capacity(numblocks_read * per_block),
+                    demod_pilot: Vec::with_capacity(numblocks_read * per_block),
                     audio: [
                         Vec::with_capacity(numblocks_read * audiob),
                         Vec::with_capacity(numblocks_read * audiob),
@@ -1826,16 +2749,6 @@ impl Decoder {
                     &block[spec.blockcut..block.len() - cut_end]
                 })
                 .collect();
-            let fpart = |get: fn(&BlockDecode) -> &[f32]| -> Vec<&[f32]> {
-                decoded_list.iter().map(|d| get(d)).collect()
-            };
-            let ipart = |get: fn(&BlockDecode) -> &[i16]| -> Vec<&[i16]> {
-                decoded_list.iter().map(|d| get(d)).collect()
-            };
-            let aparts: [Vec<&[f32]>; 2] = [
-                decoded_list.iter().map(|d| &d.video.audio[0][..]).collect(),
-                decoded_list.iter().map(|d| &d.video.audio[1][..]).collect(),
-            ];
             // Nine independent channel concatenations; run them as parallel
             // tasks on the rayon pool so the per-channel copies use more
             // memory bandwidth than the single-threaded chain. Each channel
@@ -1850,10 +2763,12 @@ impl Decoder {
             let p_efm = &mut raw.video.efm as *mut Vec<i16>;
             let p_rfhpf = &mut raw.rfhpf as *mut Vec<f32>;
             let p_input = &mut raw.input as *mut Vec<f32>;
+            let p_demod_pilot = &mut raw.video.demod_pilot as *mut Vec<f32>;
             let parts_demod: Vec<&[f32]> = decoded_list.iter().map(|d| &d.video.demod[..]).collect();
             let parts_demod_raw: Vec<&[f32]> = decoded_list.iter().map(|d| &d.video.demod_raw[..]).collect();
             let parts_demod_05: Vec<&[f32]> = decoded_list.iter().map(|d| &d.video.demod_05[..]).collect();
             let parts_demod_burst: Vec<&[f32]> = decoded_list.iter().map(|d| &d.video.demod_burst[..]).collect();
+            let parts_demod_pilot: Vec<&[f32]> = decoded_list.iter().map(|d| &d.video.demod_pilot[..]).collect();
             let parts_audio0: Vec<&[f32]> = decoded_list.iter().map(|d| &d.video.audio[0][..]).collect();
             let parts_audio1: Vec<&[f32]> = decoded_list.iter().map(|d| &d.video.audio[1][..]).collect();
             let parts_efm: Vec<&[i16]> = decoded_list.iter().map(|d| &d.video.efm[..]).collect();
@@ -1863,7 +2778,7 @@ impl Decoder {
             struct SendPtr(*mut ());
             unsafe impl Send for SendPtr {}
             unsafe impl Sync for SendPtr {}
-            let send_ptrs: [SendPtr; 9] = [
+            let send_ptrs: [SendPtr; 10] = [
                 SendPtr(p_demod as *mut ()),
                 SendPtr(p_demod_raw as *mut ()),
                 SendPtr(p_demod_05 as *mut ()),
@@ -1873,6 +2788,7 @@ impl Decoder {
                 SendPtr(p_efm as *mut ()),
                 SendPtr(p_rfhpf as *mut ()),
                 SendPtr(p_input as *mut ()),
+                SendPtr(p_demod_pilot as *mut ()),
             ];
             // One flat job list over all (channel, block) copies instead of
             // 9 nested par_iters: ~800 rayon join pairs per field cost more
@@ -1891,12 +2807,12 @@ impl Decoder {
             unsafe impl Sync for Job {}
             // Destination vecs, raw pointers, and their element sizes in the
             // fixed channel order used below.
-            let dsts: [*mut (); 9] = [
+            let dsts: [*mut (); 10] = [
                 send_ptrs[0].0, send_ptrs[1].0, send_ptrs[2].0,
                 send_ptrs[3].0, send_ptrs[4].0, send_ptrs[5].0,
-                send_ptrs[6].0, send_ptrs[7].0, send_ptrs[8].0,
+                send_ptrs[6].0, send_ptrs[7].0, send_ptrs[8].0, send_ptrs[9].0,
             ];
-            let mut all_jobs: Vec<Job> = Vec::with_capacity(9 * numblocks_read);
+            let mut all_jobs: Vec<Job> = Vec::with_capacity(10 * numblocks_read);
             // Grow each destination vec once (no zero-fill), then enqueue one
             // job per (channel, part) with its final byte address.
             macro_rules! enqueue_chan {
@@ -1932,6 +2848,8 @@ impl Decoder {
             enqueue_chan!(6, dst6, parts_efm, i16sz);
             enqueue_chan!(7, dst7, parts_rfhpf, f32sz);
             enqueue_chan!(8, dst8, parts_input, f32sz);
+            let dst9 = dsts[9];
+            enqueue_chan!(9, dst9, parts_demod_pilot, f32sz);
             // Measured on the side pool (6 threads instead of the global 3):
             // the scatter itself drops 2.15 -> 1.72 ms, but the extra memory
             // traffic slows the concurrent prefetch demod enough that the
@@ -1967,7 +2885,7 @@ impl Decoder {
             let t_ph0 = std::time::Instant::now();
             let ph2_audio0 = raw.video.audio[0].clone();
             let ph2_audio1 = raw.video.audio[1].clone();
-            let ph2_spec = Arc::clone(&self.spec);
+            let ph2_spec = Arc::clone(&spec);
             let ph2_cell: Arc<std::sync::OnceLock<Result<([Vec<f64>; 2], bool), ()>>> =
                 Arc::new(std::sync::OnceLock::new());
             let ph2_cell2 = Arc::clone(&ph2_cell);
@@ -2013,10 +2931,6 @@ impl Decoder {
             }
         }
 
-        if reached_eof {
-            return Ok(AssembleOutcome::Eof);
-        }
-
         {
             // The subtracted counters come from `self.dbg`, which a redo can
             // re-enter, so this difference can go negative. Saturate: the
@@ -2038,14 +2952,16 @@ impl Decoder {
             self.dbg.df_new = rest;
         }
         let field = Field::new(
-            self.spec.clone(),
+            spec.clone(),
             self.levels,
             rawdecode,
             prevfield,
-            // Python constructs the Field inside the decode thread, which is
-            // launched one iteration before the field is written, so its
-            // fields_written lags ours by one.
-            self.fields_written.saturating_sub(1),
+            // `Field.fields_written` is only tested for truthiness (the
+            // "first field" sync-recalibration branches in `getpulses` and
+            // `compute_linelocs`); the reference passes the decoder's own
+            // counter inline (`fields_written=self.fields_written`) and a
+            // truthy `1` in job workers.
+            self.fields_written,
             block_begin,
             false,
             mtf_level,
@@ -2056,6 +2972,7 @@ impl Decoder {
             block_begin,
             start,
             assemble_start: t_df0,
+            truncated,
         }))
     }
 
@@ -2063,16 +2980,29 @@ impl Decoder {
     /// and next-offset arithmetic. Split out of `assemble_field` so a caller
     /// can overlap the two (see `AssembledField`); the sequence of state
     /// changes is the same as when both ran back to back.
-    fn finish_field(&mut self, assembled: AssembledField) -> Result<(Field, Option<f64>)> {
+    fn finish_field(
+        &mut self,
+        assembled: AssembledField,
+        imtf_strength: f64,
+        video_eq_auto: Option<Vec<(f64, f64)>>,
+    ) -> Result<(Field, Option<f64>)> {
         let AssembledField {
             mut field,
             readloc,
             block_begin,
             start,
             assemble_start,
+            truncated: _,
         } = assembled;
+        field.decoded_imtf_strength = imtf_strength;
+        field.decoded_video_eq = video_eq_auto;
         let t_proc0 = std::time::Instant::now();
         field.process()?;
+        // `getpulses` recalibrates `ire0` in place on the shared RF levels
+        // (a np.float32 `DecoderParams["ire0"]` in the reference, which
+        // persists across fields, valid or not); carry the field's copy back
+        // to the decoder (used by every decode path, seek and warm-up too).
+        self.levels = field.levels;
         self.dbg.proc = t_proc0.elapsed().as_nanos() as u64;
         let t_df_end = std::time::Instant::now();
         self.dbg.df_rest = (t_df_end
@@ -2087,14 +3017,13 @@ impl Decoder {
                     + self.dbg.proc,
             );
 
+        // nextfieldoffset is measured in the decoded buffer, which starts at
+        // the block boundary up to a block before readloc. 8.0 subtracts that
+        // offset for an invalid field's skip as well as a valid field's next
+        // start (decoder.py decodefield).
         let offset = field.nextfieldoffset.map(|nfo| {
             nfo - (readloc as f64 - block_begin as f64)
         });
-        let offset = if field.valid {
-            offset
-        } else {
-            field.nextfieldoffset
-        };
         if std::env::var_os("LD_DBG_ALL").is_some() {
             crate::teeprintln!("DBG3 start={:.1} valid={} off={:?} nfo={:?} ll={}",
                 start, field.valid, offset, field.nextfieldoffset, field.linelocs1.first().copied().unwrap_or(-1.0));
@@ -2110,12 +3039,12 @@ impl Decoder {
     /// caller filters blocks already present in the cache so a block is never
     /// demodulated twice with different MTFs, and the memos are reused by the
     /// later fields' windows.
-    fn prefetch_plan(&self, data_start: u64, data_len: usize, start: f64) -> Vec<(u64, usize)> {
+    fn prefetch_plan(&self, data_start: u64, data_len: usize, start: f64, readlen: usize) -> Vec<(u64, usize)> {
         let spec = &self.spec;
         let blocklen = spec.blocklen as u64;
         let blocksize = spec.blocksize as u64;
         let readloc = ((start - spec.blockcut as f64) as i64).max(0) as u64;
-        let numblocks = (self.readlen as u64 / blocklen) + 2;
+        let numblocks = (readlen as u64 / blocklen) + 2;
         let begin = (readloc / blocklen) as u64 * blocklen;
         let first_block = (begin / blocksize) as usize;
         let end = begin + numblocks * blocklen;
@@ -2135,23 +3064,6 @@ impl Decoder {
             out.push((bnum, off));
         }
         out
-    }
-
-    /// Port of `checkMTF` (auto MTF only; the decoder always uses it).
-    fn check_mtf(&mut self) -> bool {
-        let oldmtf = self.mtf_level;
-        if self.bw_ratios.is_empty() {
-            return true;
-        }
-        // `np.mean` over the list (pairwise f64 summation, numpy-style) so the
-        // level tracks the reference bit-for-bit.
-        let mean = crate::decode::vits::pairwise_sum_f64(&self.bw_ratios) / self.bw_ratios.len() as f64;
-        self.mtf_level = ((mean - 1.08) / 0.38).clamp(0.0, 1.0);
-        if std::env::var_os("LD_TRACE_MTF").is_some() {
-            crate::teeprintln!("MTFCHK fw={} fdoffset={:.1} old={:.17} new={:.17} nbw={} mean={:.17} redo={}",
-                self.fields_written, self.fdoffset_abs(), oldmtf, self.mtf_level, self.bw_ratios.len(), mean, (self.mtf_level - oldmtf).abs() >= 0.05);
-        }
-        (self.mtf_level - oldmtf).abs() < 0.05
     }
 
     /// Port of `buildmetadata`: per-field JSON info plus whether a backfill
@@ -2220,7 +3132,6 @@ impl Decoder {
                     fi.sync_conf = 10;
                 } else {
                     tracing::error!("Skipped field");
-                    decode_faults |= 4;
                     fi.sync_conf = 0;
                     return Ok((fi, true));
                 }
@@ -2228,24 +3139,39 @@ impl Decoder {
         }
 
         let t_v2 = std::time::Instant::now();
-        // Reuse the metrics computed in the decode loop for this same field;
-        // only the fp-dependent line-19 metrics differ, and neither wSNR nor
-        // bPSNR read those. Borrow the previous field instead of cloning it
-        // (the clone was a multi-megabyte memcpy of demod + dspicture).
-        let fp = self.prevfield.as_ref();
-        let metrics = self
-            .cached_vits
-            .take()
-            .unwrap_or_else(|| vits::compute_vits_metrics(&self.spec, field, fp));
+        // The previous-frame-dependent NTSC metrics use fieldstack[2] (the
+        // field two commits back), which only exists once 3 fields have been
+        // written. Compute the full metrics here so the fp-dependent values
+        // are present alongside the cached base ones.
+        let fp = if self.fieldinfo.len() >= 3 {
+            self.fieldstack_prev2.as_ref()
+        } else {
+            None
+        };
+        let metrics = vits::compute_vits_metrics(&field.spec, field, fp);
+        let _ = self.cached_vits.take();
         self.dbg.meta_vits = t_v2.elapsed().as_nanos() as u64;
         fi.decode_faults = Some(decode_faults);
         fi.vits_metrics = Some(VitsMetrics {
             w_snr: metrics.w_snr,
             b_psnr: metrics.b_psnr,
+            w_snr_w: metrics.w_snr_w,
+            b_psnr_w: metrics.b_psnr_w,
+            ntsc_line19_burst70_ire: metrics.ntsc_line19_burst70_ire,
+            ntsc_line19_color_3d_raw_snr: metrics.ntsc_line19_color_3d_raw_snr,
+            ntsc_line19_burst0_ire: metrics.ntsc_line19_burst0_ire,
         });
         fi.vbi = Some(VbiData {
-            vbi_data: field.linecode.iter().flatten().copied().collect(),
+            // 8.0 `vbi_line_codes`: one code per VBI line (16, 17, 18), with
+            // a missing line as 0 so the list stays positional (flattening
+            // the Nones moves line 17/18's code into vbi0/vbi1).
+            vbi_data: field.linecode.iter().map(|lc| lc.unwrap_or(0)).collect(),
         });
+        // Reference buildmetadata updates the VBI frame-number state here,
+        // after calibration/redos and before writeout. Keeping this out of
+        // stage2 means warm-up runs before `is_clv` is first set, matching
+        // the reference's warm-up pool size.
+        self.update_frame_number(field);
 
         Ok((fi, false))
     }
@@ -2262,13 +3188,10 @@ impl Decoder {
         // skipped field's linecodes (e.g. CLV codes on a junk field) and
         // `is_clv` sticks true where the reference trims bw_ratios to 30,
         // shifting the MTF mean and every redo decision after re-acquisition.
+        let disk_loc = roundfloat(field.readloc as f64 / self.bytes_per_field, 1);
         let skipped = self.fieldinfo.last().is_some_and(|prev| {
             prev.is_first_field == field.is_first_field()
-                && !inrange(
-                    field.readloc as f64 / self.bytes_per_field - prev.disk_loc,
-                    0.95,
-                    1.05,
-                )
+                && !inrange(disk_loc - prev.disk_loc, 0.95, 1.05)
         });
         if skipped {
             return;
@@ -2292,6 +3215,18 @@ impl Decoder {
         self.scan_prev_linecode = None;
     }
 
+    /// Reference `roughseek(field_location)` with its float field position
+    /// (--start accepts fractional frames).
+    pub fn rough_seek_frames(&mut self, field_position: f64) {
+        let loc = (field_position.max(0.0)) * self.spec.bytes_per_field() as f64;
+        let whole = loc.floor();
+        self.fdoffset = whole as u64;
+        self.fdoffset_frac = loc - whole;
+        self.frame_number = None;
+        self.scan_prev_linecode = None;
+    }
+
+
     /// Set the IRE level reported as `black16bIre` (port of `LDdecode.blackIRE`:
     /// 7.5 for NTSC setup, 0 for `--NTSCJ`).
     pub fn set_black_ire(&mut self, ire: f64) {
@@ -2305,9 +3240,23 @@ impl Decoder {
         self.fdoffset_frac = 0.0;
     }
 
+    /// Position at a floating point absolute input sample offset
+    /// (--start_fileloc).
+    pub fn set_position_samples_f64(&mut self, samples: f64) {
+        let whole = samples.max(0.0).floor();
+        self.fdoffset = whole as u64;
+        self.fdoffset_frac = samples.max(0.0) - whole;
+    }
+
     /// The current decode position expressed as a field index.
     pub fn field_index(&self) -> i64 {
         (self.fdoffset / self.spec.bytes_per_field() as u64) as i64
+    }
+
+    /// The current decode position as a fractional field index (keeps the
+    /// sub-sample remainder used by `--start`/`roughseek`).
+    pub fn field_index_f64(&self) -> f64 {
+        (self.fdoffset as f64 + self.fdoffset_frac) / self.spec.bytes_per_field() as f64
     }
 
     /// The VBI frame number of the last decoded frame, if one was read.
@@ -2344,19 +3293,42 @@ impl Decoder {
         final_chunk: bool,
     ) -> Result<ScannedField> {
         let start = self.fdoffset_abs();
-        let outcome =
-            self.assemble_field(data, data_start, final_chunk, start, None, false, 0.0)?;
-        let (mut field, offset) = match outcome {
+        // Reference `decodefield(self.fdoffset, 0)` has `prevfield=None`, so
+        // `wide` defaults to true and it reads `readlen_first` (not `readlen`).
+        let spec = Arc::clone(&self.spec);
+        let filter_gen = self.filter_gen;
+        let outcome = self.assemble_field(
+            data,
+            data_start,
+            final_chunk,
+            start,
+            None,
+            false,
+            0.0,
+            true,
+            spec,
+            filter_gen,
+        )?;
+        let imtf_strength = self.calib.imtf_strength;
+        let video_eq_auto = self.calib.video_eq_auto.clone();
+        let (field, offset) = match outcome {
             AssembleOutcome::NeedData(needed) => return Ok(ScannedField::NeedData(needed)),
             AssembleOutcome::Eof => return Ok(ScannedField::Eof),
-            AssembleOutcome::Field(assembled) => self.finish_field(assembled)?,
+            AssembleOutcome::Field(assembled) => {
+                let truncated = assembled.truncated;
+                let (field, offset) = self.finish_field(assembled, imtf_strength, video_eq_auto)?;
+                if !field.valid && truncated {
+                    return Ok(ScannedField::Eof);
+                }
+                (field, offset)
+            }
         };
         if let Some(off) = offset {
             self.advance_fdoffset(off);
         }
-        // `getpulses` recalibrates the shared RF levels in place, so a scan
-        // field's levels are what the next field (and the real decode) sees.
-        self.levels = field.levels;
+        // `finish_field` already carried `field.levels` back to the decoder,
+        // so a scan field's recalibrated RF levels are what the next field
+        // (and the real decode) sees.
         // `decodefield` never updates the readfield-side previous-field hint,
         // so the first field of the decode after a seek is decoded without one.
         self.prevfield = None;
@@ -2371,6 +3343,7 @@ impl Decoder {
             valid: field.valid,
             readloc: field.readloc,
             frame_number,
+            early_clv: self.early_clv,
         })
     }
 
@@ -2395,7 +3368,7 @@ impl Decoder {
                     let _ = f.write_all(&v.to_le_bytes());
                 }
                 drop(f);
-                let out = self.efm_pll.process(&wf.efm_raw);
+                let out = self.process_efm(&wf.efm_raw);
                 let mut f = std::fs::File::create(format!("{}/f{:03}_out.bin", dir, ps)).unwrap();
                 for &v in &out {
                     let _ = f.write_all(&[v as u8]);
@@ -2403,33 +3376,11 @@ impl Decoder {
                 drop(f);
                 out
             } else {
-                let spec = if wf.efm_token != 0 {
-                    self.pll_spec.take(wf.efm_token, self.pll_gen)
-                } else {
-                    None
-                };
-                if let Some((state, out)) = spec {
-                    // The helper ran the same `process` from the state
-                    // snapshotted for this very field, so installing it (and
-                    // its resulting state) is the inline call, moved earlier.
-                    self.pll_gen += 1;
-                    self.efm_pll.set_state(state);
-                    out
-                } else {
-                    self.pll_gen += 1;
-                    self.efm_pll.process(&wf.efm_raw)
-                }
+                self.process_efm(&wf.efm_raw)
             }
         } else {
             Vec::new()
         };
-        static PLLSPEC: crate::envflag::CachedFlag = crate::envflag::CachedFlag::new();
-        if PLLSPEC.get("LD_PLLSPEC") {
-            let (c, f) = (self.pll_spec.commits, self.pll_spec.fallbacks);
-            if (c + f) % 500 == 0 {
-                crate::teeprintln!("PLLSPEC commits={} fallbacks={}", c, f);
-            }
-        }
         wf.info.audio_samples = wf.audio.len() / 2;
         wf.info.efm_t_values = wf.efm.len();
         wf.info.ac3_symbols = 0;
@@ -2451,6 +3402,10 @@ impl Decoder {
             prev.audio_samples = wf.info.audio_samples;
             prev.ac3_symbols = wf.info.ac3_symbols;
         }
+        self.chroma_record.push((
+            Some(wf.info.median_burst_ire),
+            wf.decoded_imtf_strength,
+        ));
         self.fieldinfo.push(wf.info.clone());
         self.fields_written += 1;
         Ok(wf)
@@ -2477,6 +3432,13 @@ impl Decoder {
         self.clv_frame_num = None;
         self.early_clv = false;
         let mut leadout_count = 0i64;
+        // Consecutive-frame lead-out confirmation, as in 8.0: a single
+        // frame with two 0x80EEEE codes can be a mid-programme misread, so
+        // require the hit on two consecutive frames.
+        if !self.leadout_hit {
+            self.leadout_run = 0;
+        }
+        self.leadout_hit = false;
 
         for &l in f1_linecode.iter().chain(f2_linecode) {
             let Some(l) = l else { continue };
@@ -2484,8 +3446,13 @@ impl Decoder {
             if l == 0x80EEEE {
                 // lead-out reached
                 leadout_count += 1;
-                if leadout_count == 2 {
-                    self.lead_out = true;
+                if leadout_count == 2 && !self.leadout_hit {
+                    self.leadout_hit = true;
+                    self.leadout_run += 1;
+                    if self.leadout_run >= 2 {
+                        tracing::debug!("VBI: lead-out confirmed");
+                        self.lead_out = true;
+                    }
                 }
             } else if l == 0x88FFFF {
                 // lead-in
@@ -2533,6 +3500,54 @@ impl Decoder {
     }
 
     /// Decoder metadata for the JSON sidecar (port of `build_json`).
+    /// Drain the EFM timing demodulator's pending tail at end of stream (8.0
+    /// `_close_outputs`: written after the last field, outside efmTValues).
+    pub fn flush_efm(&mut self) -> Vec<i8> {
+        if !self.digital_audio {
+            return Vec::new();
+        }
+        let tail = self.efm_pll.flush();
+        if self.efm_conf_packed && !tail.is_empty() {
+            pack_t_conf(&tail, self.efm_pll.conf_view())
+        } else {
+            tail
+        }
+    }
+
+    fn chroma_note(&self) -> String {
+        let nominal_ire = if self.spec.sys.pal { 150.0 / 7.0 } else { 20.0 };
+        let db_per_unit = self
+            .spec
+            .inverse_mtf_log_db(self.spec.sys_fsc_mhz * 1e6);
+        chroma_correction_note(
+            &self.chroma_record,
+            nominal_ire,
+            db_per_unit,
+            self.calib.auto_chroma,
+        )
+    }
+
+    fn capture_notes_with(&self, chroma_note: String) -> String {
+        let mut note_parts: Vec<String> = Vec::new();
+        if self.spec.sys.pal {
+            note_parts.push("LaserDisc PAL: pilot burst may be present in blanking".to_string());
+        }
+        if self.spec.output_cvbs && self.spec.cvbs_legacy_origin {
+            note_parts.push(
+                "ld-decode legacy line origin: frames are not 0H-aligned (0H falls where the disc's SC/H puts it)"
+                    .to_string(),
+            );
+        }
+        note_parts.push(chroma_note);
+        note_parts.join("; ")
+    }
+
+    /// CVBS `.meta` capture notes (the TBC metadata's notes with the legacy
+    /// line-origin note included when `--cvbs-legacy-origin` is set).
+    pub fn cvbs_capture_notes(&self) -> Option<String> {
+        Some(self.capture_notes_with(self.chroma_note()))
+    }
+
     pub fn metadata(&self) -> Option<DecoderMetadata> {
         let m = self.metadata.as_ref()?;
         let ire_to_output = |ire: f64| {
@@ -2552,6 +3567,7 @@ impl Decoder {
         let black = ire_to_output(self.black_ire);
         let blanking = ire_to_output(0.0);
         let white = ire_to_output(100.0);
+        let capture_notes = Some(self.capture_notes_with(self.chroma_note()));
         Some(DecoderMetadata {
             system: if self.spec.sys.pal { ColorSystem::Pal.as_str() } else { ColorSystem::Ntsc.as_str() },
             number_of_sequential_fields: self.fieldinfo.len(),
@@ -2565,8 +3581,71 @@ impl Decoder {
             colour_burst_end: to_sample(self.spec.sys_color_burst_us[1]),
             active_video_start: to_sample(self.spec.sys_active_video_us[0]),
             active_video_end: to_sample(self.spec.sys_active_video_us[1]),
+            capture_notes,
         })
     }
+}
+
+fn median_f64(values: &mut [f64]) -> f64 {
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = values.len();
+    let mid = n / 2;
+    if n % 2 == 0 {
+        (values[mid - 1] + values[mid]) / 2.0
+    } else {
+        values[mid]
+    }
+}
+
+/// Port of `chroma_correction_note` from `metrics.py`.
+fn chroma_correction_note(
+    record: &[(Option<f64>, f64)],
+    nominal_ire: f64,
+    db_per_unit_at_fsc: f64,
+    auto: bool,
+) -> String {
+    let usable: Vec<(f64, f64)> = record
+        .iter()
+        .filter_map(|&(b, s)| {
+            b.filter(|&b| b.is_finite() && b > 5.0)
+                .map(|b| (b, s))
+        })
+        .collect();
+    let mut parts = vec![format!("chroma_correction={}", if auto { "auto" } else { "off" })];
+    if usable.is_empty() {
+        return parts.join("; ");
+    }
+    let bursts: Vec<f64> = usable.iter().map(|&(b, _)| b).collect();
+    let strengths: Vec<f64> = usable.iter().map(|&(_, s)| s).collect();
+    let written = median_f64(&mut bursts.clone());
+    let uncorrected_vals: Vec<f64> = usable
+        .iter()
+        .map(|&(b, s)| b / 10f64.powf(s * db_per_unit_at_fsc / 20.0))
+        .collect();
+    let uncorrected = median_f64(&mut uncorrected_vals.clone());
+    let min_s = strengths.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_s = strengths.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if auto {
+        let strength = median_f64(&mut strengths.clone());
+        parts.push(format!(
+            "inverse_mtf_strength={:.3} ({:.3}..{:.3})",
+            strength, min_s, max_s
+        ));
+        parts.push(format!(
+            "inverse_mtf_gain_at_fsc_db={:.2}",
+            strength * db_per_unit_at_fsc
+        ));
+    }
+    parts.push(format!("median_burst_ire={:.2}", written));
+    if auto {
+        parts.push(format!("median_burst_ire_uncorrected={:.2}", uncorrected));
+    }
+    parts.push(format!("nominal_burst_ire={:.2}", nominal_ire));
+    parts.push(format!(
+        "chroma_gain_to_nominal={:.4}",
+        nominal_ire / written
+    ));
+    parts.join("; ")
 }
 
 fn inrange(a: f64, mi: f64, ma: f64) -> bool {
@@ -2595,6 +3674,7 @@ fn decode_bcd(bcd: i64) -> Result<i64, ()> {
 /// per-part copies spread across the rayon pool. The destination layout is
 /// identical to sequential `extend_from_slice` calls in `parts` order; only
 /// the copy parallelism differs, so the produced bytes are the same.
+#[allow(dead_code)]
 fn write_par_concat<T: Copy + Send + Sync>(dst: &mut Vec<T>, parts: &[&[T]]) {
     let lens: Vec<usize> = parts.iter().map(|p| p.len()).collect();
     let total: usize = lens.iter().sum();
@@ -2713,4 +3793,146 @@ fn gpu_demod_blocks(
         }
     }
     out
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // Do not let a detached prefetch worker outlive the decoder: it calls
+        // the C++ ducc FFT and plan cache, whose static destructors run as the
+        // process exits.
+        self.join_pending_prefetch();
+    }
+}
+
+
+#[cfg(test)]
+mod speculation_tests {
+    use super::{
+        mtf_within_speculation_tolerance, select_chroma_dg, snapshot_lookup_index,
+        window_blocks, window_mismatch_text, ChromaDgKey, ReferenceWindowModel,
+    };
+
+    fn key(slope: f64, phase: f64) -> ChromaDgKey {
+        ChromaDgKey {
+            slope,
+            phase,
+            vsync_ire: -40.0,
+            luma_gain: 1.0,
+        }
+    }
+
+    #[test]
+    fn tolerant_keeps_inflight_deadband_trim() {
+        let old = key(-0.0024685272205024686, -0.046779281093344505);
+        let new = key(-0.0024389775430996314, -0.040238960836501074);
+        assert_eq!(select_chroma_dg(Some(old), new, true), old);
+        assert_eq!(select_chroma_dg(Some(old), new, false), new);
+    }
+
+    #[test]
+    fn tolerant_reapplies_large_or_inactive_change() {
+        let old = key(-0.002344634184967403, 0.0);
+        let new = key(-0.0024685272205024686, -0.046779281093344505);
+        assert_eq!(select_chroma_dg(Some(old), new, true), new);
+        let inactive_old = key(0.0, 0.0);
+        let small = key(-0.0005, 0.0);
+        assert_eq!(select_chroma_dg(Some(inactive_old), small, true), small);
+        assert_eq!(select_chroma_dg(None, small, true), small);
+    }
+
+    #[test]
+    fn tolerant_requires_exact_vsync_and_luma_gain() {
+        let old = key(-0.0024685, -0.04678);
+        let mut new = key(-0.0024390, -0.04024);
+        assert_eq!(select_chroma_dg(Some(old), new, true), old);
+        new.vsync_ire = -41.0;
+        assert_eq!(select_chroma_dg(Some(old), new, true), new);
+        new.vsync_ire = old.vsync_ire;
+        new.luma_gain = 1.01;
+        assert_eq!(select_chroma_dg(Some(old), new, true), new);
+    }
+
+    #[test]
+    fn snapshot_lookup_honours_lead_ring_base_and_reset() {
+        assert_eq!(snapshot_lookup_index(0, 0, 7, 0), None);
+        assert_eq!(snapshot_lookup_index(7, 0, 7, 0), None);
+        assert_eq!(snapshot_lookup_index(8, 0, 7, 0), Some(0));
+        assert_eq!(snapshot_lookup_index(20, 12, 7, 0), Some(12));
+        assert_eq!(snapshot_lookup_index(20, 12, 7, 15), Some(15));
+        assert_eq!(snapshot_lookup_index(10, 20, 7, 0), None);
+    }
+
+    #[test]
+    fn mtf_speculation_tolerance_is_inclusive() {
+        assert!(mtf_within_speculation_tolerance(0.75, 1.0, 0.25));
+        assert!(mtf_within_speculation_tolerance(1.0, 0.75, 0.25));
+        assert!(!mtf_within_speculation_tolerance(0.7499, 1.0, 0.25));
+    }
+
+    #[test]
+    fn window_mismatch_compares_block_quantized_readloc() {
+        let differs = |start: f64, predicted: f64| {
+            let (p, t) = window_blocks(start, predicted, 1024, 32768);
+            p != t
+        };
+        assert!(!differs(1000.0 + 1024.0 + 32767.0, 1002.0 + 1024.0 + 32767.0));
+        assert!(differs(1024.0 + 32768.0, 1024.0 + 32767.0));
+        assert!(differs(500.0, 1024.0 + 32768.0));
+    }
+
+    #[test]
+    fn window_mismatch_detail_matches_reference_text() {
+        // Stock GGV1069 full decode rows: field 8 (true block 5311, predicted
+        // one block early) and field 30 (true 5759, predicted one late).
+        let text = |start: f64, predicted: f64| {
+            let (p, t) = window_blocks(start, predicted, 1024, 32768);
+            window_mismatch_text(p, t)
+        };
+        assert_eq!(
+            text(174_039_919.0, 174_031_871.0),
+            "predicted window block 5310, true 5311 (delta -1)"
+        );
+        assert_eq!(
+            text(188_738_651.0, 188_744_704.0),
+            "predicted window block 5760, true 5759 (delta +1)"
+        );
+    }
+
+    #[test]
+    fn reference_window_steady_predictor_tracks_rebase_history() {
+        let mut model = ReferenceWindowModel::new(668546.0, 666004.0, 36);
+        model.reset(1_000_000.0, false);
+        let mut start = 1_000_000.0;
+        for i in 0..64 {
+            let is_first = i % 2 == 1;
+            let next = start + if is_first { 668_546.0 } else { 666_004.0 };
+            let _ = model.begin_field(start);
+            model.finish_field(start, next, is_first);
+            start = next;
+        }
+        let predicted = model.begin_field(start);
+        assert!((predicted - start).abs() < 2.0);
+    }
+
+    #[test]
+    fn reference_window_reentry_cancel_and_reset() {
+        let mut model = ReferenceWindowModel::new(668546.0, 666004.0, 36);
+        model.reset(1_000_000.0, false);
+        let first = model.begin_field(1_000_000.0);
+        // A partial-window decode asks for more data and retries the field.
+        assert_eq!(model.begin_field(1_000_000.0), first);
+        model.finish_field(1_000_000.0, 1_666_004.0, false);
+        assert_eq!(model.next_seq, 1);
+        let skipped = model.begin_field(1_666_004.0);
+        assert_eq!(skipped, 1_666_004.0);
+        model.cancel_field();
+        assert_eq!(model.pending_prediction, None);
+        // After a hard reset the model starts again from the current truth.
+        model.reset(2_000_000.0, true);
+        assert_eq!(model.next_seq, 0);
+        assert_eq!(model.begin_field(2_000_000.0), 2_000_000.0);
+        model.finish_field(2_000_000.0, 2_668_546.0, true);
+        assert_eq!(model.next_seq, 1);
+        assert_eq!(model.pending_prediction, None);
+    }
 }

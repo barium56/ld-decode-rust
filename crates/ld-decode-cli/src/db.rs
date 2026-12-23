@@ -12,13 +12,10 @@
 //! per-writeout SQL in the reference.
 
 use anyhow::{Context, Result};
-use ld_decode::{DecoderMetadata, FieldInfoEntry};
+use ld_decode::{
+    DecoderMetadata, FieldInfoEntry, SpeculationRow, REFERENCE_BRANCH, REFERENCE_COMMIT,
+};
 use rusqlite::{params, Connection};
-
-/// `gitBranch` / `gitCommit` reported in the `capture` table, from the
-/// reference version string `release:7.4.0` (kept in sync with writer.rs).
-const GIT_BRANCH: &str = "release";
-const GIT_COMMIT: &str = "7.4.0";
 
 /// Schema, mirroring `create_db_schema` in the reference (table names,
 /// columns, constraints and `PRAGMA user_version = 1`).
@@ -84,6 +81,11 @@ CREATE TABLE vits_metrics (
     field_id INTEGER NOT NULL,
     b_psnr REAL,
     w_snr REAL,
+    b_psnr_weighted REAL,
+    w_snr_weighted REAL,
+    ntsc_line19_burst70_ire REAL,
+    ntsc_line19_color_3d_raw_snr REAL,
+    ntsc_line19_burst0_ire REAL,
     FOREIGN KEY (capture_id, field_id)
         REFERENCES field_record(capture_id, field_id) ON DELETE CASCADE,
     PRIMARY KEY (capture_id, field_id)
@@ -136,6 +138,14 @@ CREATE TABLE closed_caption (
         REFERENCES field_record(capture_id, field_id) ON DELETE CASCADE,
     PRIMARY KEY (capture_id, field_id)
 );
+
+CREATE TABLE speculation_log (
+    capture_id INTEGER NOT NULL,
+    field_id INTEGER NOT NULL,
+    file_loc INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    detail TEXT
+);
 "#;
 
 pub struct DbWriter {
@@ -155,14 +165,13 @@ impl DbWriter {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("creating database {}", path.display()))?;
-        // Durability pragmas the reference does not need to match: the db is
-        // derived data (a full decode regenerates it), so WAL + NORMAL sync
-        // trade crash-safety for removing the per-transaction fsync cost that
-        // otherwise dominates the per-field write time.
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .with_context(|| "setting WAL journal mode".to_string())?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .with_context(|| "setting synchronous=NORMAL".to_string())?;
+        // Match the reference bulk-write pragmas (journalling off, no sync).
+        conn.pragma_update(None, "journal_mode", "OFF")
+            .with_context(|| "setting journal_mode=OFF".to_string())?;
+        conn.pragma_update(None, "synchronous", "OFF")
+            .with_context(|| "setting synchronous=OFF".to_string())?;
+        conn.pragma_update(None, "temp_store", "MEMORY")
+            .with_context(|| "setting temp_store=MEMORY".to_string())?;
         conn.execute_batch(SCHEMA)
             .with_context(|| format!("initialising database {}", path.display()))?;
         Ok(Self {
@@ -237,19 +246,30 @@ impl DbWriter {
         if let Some(metrics) = &info.vits_metrics {
             tx.execute(
                 "INSERT INTO vits_metrics (
-                    capture_id, field_id, w_snr, b_psnr
-                ) VALUES (?1, ?2, ?3, ?4)",
+                    capture_id, field_id, w_snr, b_psnr,
+                    w_snr_weighted, b_psnr_weighted,
+                    ntsc_line19_burst70_ire, ntsc_line19_color_3d_raw_snr,
+                    ntsc_line19_burst0_ire
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     capture_id,
                     field_id,
                     metrics.w_snr.unwrap_or(0.0),
                     metrics.b_psnr.unwrap_or(0.0),
+                    metrics.w_snr_w,
+                    metrics.b_psnr_w,
+                    metrics.ntsc_line19_burst70_ire,
+                    metrics.ntsc_line19_color_3d_raw_snr,
+                    metrics.ntsc_line19_burst0_ire,
                 ],
             )?;
         }
 
         if let Some(vbi) = &info.vbi {
-            if !vbi.vbi_data.is_empty() {
+            // 8.0 `_write_field_db` inserts only `if any(vbi_data)`: with the
+            // positional line-code list a field whose line 16/17/18 codes are
+            // all missing is [0, 0, 0] and gets no row.
+            if vbi.vbi_data.iter().any(|&v| v != 0) {
                 // The reference pads to exactly three values.
                 let mut vals = [0i64; 3];
                 for (slot, v) in vals.iter_mut().zip(vbi.vbi_data.iter()) {
@@ -286,6 +306,38 @@ impl DbWriter {
         tx.commit()?;
         Ok(())
     }
+
+    /// Insert one `speculation_log` row (8.0 `_db_log_speculation`): rows are
+    /// written as they are logged, in log order. `capture_id` falls back to 0
+    /// like the reference's `self.capture_id or 0`.
+    pub fn write_speculation(&mut self, row: &SpeculationRow) -> Result<()> {
+        let capture_id = self.capture_id.unwrap_or(0);
+        self.conn.execute(
+            "INSERT INTO speculation_log (
+                capture_id, field_id, file_loc, reason, detail
+            ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                capture_id,
+                row.field_id as i64,
+                row.file_loc as i64,
+                row.reason,
+                row.detail,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Final capture-row refresh at close (reference `build_sqlite_metadata`
+    /// called from `close()`), so capture_notes and calibration-derived
+    /// values reflect the whole decode.
+    pub fn finalize_capture(&mut self, metadata: &DecoderMetadata) -> Result<()> {
+        if let Some(id) = self.capture_id {
+            let tx = self.conn.transaction()?;
+            update_capture(&tx, id, metadata)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
 }
 
 /// Capture-row values, mirroring `build_sqlite_metadata` reading `build_json`.
@@ -304,14 +356,15 @@ struct CaptureValues<'a> {
     white_16b_ire: f64,
     black_16b_ire: f64,
     blanking_16b_ire: f64,
+    capture_notes: Option<&'a str>,
 }
 
 impl<'a> CaptureValues<'a> {
     fn from_metadata(m: &'a DecoderMetadata) -> Self {
         Self {
             system: m.system,
-            git_branch: GIT_BRANCH,
-            git_commit: GIT_COMMIT,
+            git_branch: REFERENCE_BRANCH,
+            git_commit: REFERENCE_COMMIT,
             sample_rate: m.sample_rate,
             active_video_start: m.active_video_start,
             active_video_end: m.active_video_end,
@@ -323,13 +376,14 @@ impl<'a> CaptureValues<'a> {
             white_16b_ire: m.white_16b_ire,
             black_16b_ire: m.black_16b_ire,
             blanking_16b_ire: m.blanking_16b_ire,
+            capture_notes: m.capture_notes.as_deref(),
         }
     }
 }
 
 fn insert_capture(tx: &rusqlite::Transaction<'_>, m: &DecoderMetadata) -> Result<i64> {
     let v = CaptureValues::from_metadata(m);
-    // Reference order of values for the 18 INSERT columns (is_mapped=0,
+    // Reference order of values for the 19 INSERT columns (is_mapped=0,
     // is_subcarrier_locked = (system == "NTSC"), is_widescreen=0).
     tx.execute(
         "INSERT INTO capture (
@@ -338,9 +392,10 @@ fn insert_capture(tx: &rusqlite::Transaction<'_>, m: &DecoderMetadata) -> Result
                 field_width, field_height, number_of_sequential_fields,
                 colour_burst_start, colour_burst_end,
                 white_16b_ire, black_16b_ire, blanking_16b_ire,
-                is_mapped, is_subcarrier_locked, is_widescreen
+                is_mapped, is_subcarrier_locked, is_widescreen,
+                capture_notes
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                      ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                      ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 v.system,
                 "ld-decode",
@@ -360,6 +415,7 @@ fn insert_capture(tx: &rusqlite::Transaction<'_>, m: &DecoderMetadata) -> Result
                 0,
                 if v.system == "NTSC" { 1 } else { 0 },
                 0,
+                v.capture_notes,
             ],
     )?;
     Ok(tx.last_insert_rowid())
@@ -387,8 +443,9 @@ fn update_capture(tx: &rusqlite::Transaction<'_>, id: i64, m: &DecoderMetadata) 
                 field_width=?8, field_height=?9, number_of_sequential_fields=?10,
                 colour_burst_start=?11, colour_burst_end=?12,
                 white_16b_ire=?13, black_16b_ire=?14, blanking_16b_ire=?15,
-                is_mapped=?16, is_subcarrier_locked=?17, is_widescreen=?18
-            WHERE capture_id = ?19",
+                is_mapped=?16, is_subcarrier_locked=?17, is_widescreen=?18,
+                capture_notes=?19
+            WHERE capture_id = ?20",
             params![
                 v.system,
                 "ld-decode",
@@ -408,6 +465,7 @@ fn update_capture(tx: &rusqlite::Transaction<'_>, id: i64, m: &DecoderMetadata) 
                 0,
                 if v.system == "NTSC" { 1 } else { 0 },
                 0,
+                v.capture_notes,
                 id,
             ],
     )?;
@@ -420,16 +478,6 @@ fn insert_pcm(tx: &rusqlite::Transaction<'_>, capture_id: i64) -> Result<()> {
             capture_id, bits, is_little_endian, is_signed, sample_rate
         ) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![capture_id, 16, 1, 1, 44100],
-    )?;
-    Ok(())
-}
-
-fn update_pcm(tx: &rusqlite::Transaction<'_>, capture_id: i64) -> Result<()> {
-    tx.execute(
-        "UPDATE pcm_audio_parameters SET
-            bits=?1, is_little_endian=?2, is_signed=?3, sample_rate=?4
-        WHERE capture_id = ?5",
-        params![16, 1, 1, 44100, capture_id],
     )?;
     Ok(())
 }

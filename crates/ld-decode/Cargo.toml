@@ -13,7 +13,6 @@ anyhow = "1"
 libloading = "0.8"
 num-traits = "0.2"
 rayon = "1"
-realfft = "3"
 rustfft = "6"
 sci-rs = "0.4"
 serde = { version = "1", features = ["derive"] }

@@ -2,15 +2,19 @@
 //! decoder filter parameters, the FFT-domain filter bank, and the measured
 //! filter delays. Ported from `lddecode/core.py` (SysParams_NTSC,
 //! FilterParams_NTSC, RFDecode.computefilters/computedelays).
+#![allow(dead_code)]
 
 use std::f64::consts::{PI, TAU};
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use rustfft::num_complex::Complex64;
 use sci_rs::signal::filter::design::FilterBandType;
 
 use crate::decode::{calczc, demod_block_cpu, DemodSpecRef, BLOCKSIZE};
-use crate::request::{ColorSystem, DecodeRequest, WowInterpolation};
+use crate::request::{
+    ColorSystem, DecodeRequest, EfmConfMode, EfmDemodKind, MtfServoReference, WowInterpolation,
+};
 
 // ---------------------------------------------------------------------------
 // NTSC system parameters (SysParams_NTSC in core.py)
@@ -58,7 +62,7 @@ pub(crate) const DP_VIDEO_HPF_ORDER: usize = 4;
 
 /// Everything that differs between the two systems: the system constants
 /// (`SysParams_*`) and the filter parameters (`FilterParams_*`), both from
-/// ld-decode 7.4. PAL has no byte-parity target.
+/// ld-decode 8.0; NCC/PAL parity settings are in `SysTable`.
 #[derive(Clone, Copy)]
 pub(crate) struct SysTable {
     pub pal: bool,
@@ -105,7 +109,31 @@ pub(crate) struct SysTable {
     pub rf_zero_phase: bool,
     /// The `lowband` preset: (bpf low, bpf high, lpf).
     pub lowband: (f64, f64, f64),
+    /// Static zero-phase video EQ anchors (NTSC only in 8.0).
+    pub video_eq: Option<&'static [(f64, f64)]>,
+    /// Pre-demod MTF model: true = readout compensation, false = pole pair.
+    pub mtf_readout: bool,
+    pub readout_rim_intensity: f64,
+    pub readout_ref_cutoff_hz: f64,
+    pub readout_ref_hz: f64,
+    pub readout_zero_fraction: f64,
+    pub readout_zero_min_hz: f64,
+    pub readout_max_boost_db: f64,
+    pub readout_chain_band_hz: (f64, f64),
+    /// Top of the chroma band for the inverse-MTF chroma correction base.
+    pub inverse_mtf_hold_hz: Option<f64>,
+    /// Default de-emphasis strength (8.0: NTSC 0.96, PAL 1.0).
+    pub default_deemp_strength: f64,
 }
+
+pub(crate) const NTSC_VIDEO_EQ: [(f64, f64); 6] = [
+    (0.5e6, -0.02),
+    (1.0e6, 0.14),
+    (2.0e6, 0.50),
+    (3.0e6, -0.15),
+    (3.58e6, -0.39),
+    (4.2e6, -0.05),
+];
 
 pub(crate) const NTSC: SysTable = SysTable {
     pal: false,
@@ -149,7 +177,18 @@ pub(crate) const NTSC: SysTable = SysTable {
     mtf_poledist: DP_MTF_POLEDIST,
     mtf_freq: DP_MTF_FREQ,
     rf_zero_phase: false,
-    lowband: (3_800_000.0, 12_500_000.0, 4_200_000.0),
+    lowband: (3_400_000.0, 12_500_000.0, 4_200_000.0),
+    video_eq: Some(&NTSC_VIDEO_EQ),
+    mtf_readout: true,
+    readout_rim_intensity: 0.23,
+    readout_ref_cutoff_hz: 2.0 * 0.40 / 632.8e-9 * 2.0 * PI * 0.055 * (30000.0 / 1001.0),
+    readout_ref_hz: 8.1e6,
+    readout_zero_fraction: 0.90,
+    readout_zero_min_hz: 13.0e6,
+    readout_max_boost_db: 26.0,
+    readout_chain_band_hz: (3.4e6, 13.5e6),
+    inverse_mtf_hold_hz: Some(4.2e6),
+    default_deemp_strength: 0.96,
 };
 
 /// PAL fsc: 283.75 x 15625 Hz + 25 Hz.
@@ -180,7 +219,7 @@ pub(crate) const PAL: SysTable = SysTable {
     field_phases: 8,
     vits_whitelocs: &[[19, 12, 8]],
     vits_code_slices: &[[16, 11, 49, 85], [17, 11, 49, 85]],
-    audio_notchwidth: 200_000.0,
+    audio_notchwidth: 150_000.0,
     audio_notchorder: 2,
     audio_filterwidth: 100_000.0,
     audio_filterorder: 900,
@@ -189,13 +228,24 @@ pub(crate) const PAL: SysTable = SysTable {
     video_bpf_low_order: 2,
     video_bpf_high: 14_000_000.0,
     video_bpf_high_order: 3,
-    video_lpf_freq: 5_800_000.0,
-    video_lpf_order: 7,
+    video_lpf_freq: 6_300_000.0,
+    video_lpf_order: 16,
     mtf_basemult: 1.0,
     mtf_poledist: 0.70,
     mtf_freq: 10.0,
-    rf_zero_phase: false,
+    rf_zero_phase: true,
     lowband: (3_200_000.0, 13_000_000.0, 4_800_000.0),
+    video_eq: None,
+    mtf_readout: false,
+    readout_rim_intensity: 0.23,
+    readout_ref_cutoff_hz: 2.0 * 0.40 / 632.8e-9 * 2.0 * PI * 0.055 * 25.0,
+    readout_ref_hz: 7.1e6,
+    readout_zero_fraction: 0.95,
+    readout_zero_min_hz: 0.0,
+    readout_max_boost_db: 26.0,
+    readout_chain_band_hz: (2.3e6, 12.9e6),
+    inverse_mtf_hold_hz: None,
+    default_deemp_strength: 1.0,
 };
 
 impl SysTable {
@@ -249,17 +299,17 @@ impl SysTable {
 /// been decoding with all along -- are now used on every platform, with the
 /// platform library kept only for operands a port declines.
 #[inline]
-fn numpy_cos(x: f64) -> f64 {
+pub(crate) fn numpy_cos(x: f64) -> f64 {
     crate::optimized::ucrt_math::cos_or_libm(x)
 }
 
 #[inline]
-fn numpy_sin(x: f64) -> f64 {
+pub(crate) fn numpy_sin(x: f64) -> f64 {
     crate::optimized::ucrt_math::sin_or_libm(x)
 }
 
 #[inline]
-fn numpy_exp(x: f64) -> f64 {
+pub(crate) fn numpy_exp(x: f64) -> f64 {
     crate::optimized::ucrt_exp_log::exp(x)
 }
 
@@ -590,7 +640,7 @@ fn gen_bpf_supergauss(
     let log2_half = numpy_pow(numpy_log(2.0) / 2.0, 1.0 / (2.0 * order as f64));
     // numpy's `linspace(0, nyquist, n)` builds `i * (delta/div) + start`.
     let step = nyquist_hz / (half - 1) as f64;
-    let mut sg: Vec<f64> = (0..half)
+    let sg: Vec<f64> = (0..half)
         .map(|i| {
             let x = i as f64 * step;
             let arg = 2.0 * (x - centerfreq) * log2_half / freq;
@@ -600,9 +650,11 @@ fn gen_bpf_supergauss(
             numpy_exp(-2.0 * numpy_pow(arg, 2.0 * order as f64))
         })
         .collect();
-    sg.pop(); // [:-1]
+    // np.concatenate([sg, np.flip(sg[1:-1])])
     let mut out = sg.clone();
-    out.extend(sg.iter().rev());
+    for k in (1..half - 1).rev() {
+        out.push(sg[k]);
+    }
     out
 }
 
@@ -646,7 +698,7 @@ fn find_interval(t: &[f64], k: usize, xval: f64, prev_l: i64, extrapolate: bool)
 /// `_deBoor_D` from scipy's `__fitpack.cc`, verbatim arithmetic. On return
 /// `result[0..=k]` holds the k+1 nonzero B-spline values (derivative order
 /// `m`); `result[k+1..]` is scratch.
-fn deboor_d(t: &[f64], x: f64, k: usize, ell: i64, m: usize, result: &mut [f64]) {
+pub(crate) fn deboor_d(t: &[f64], x: f64, k: usize, ell: i64, m: usize, result: &mut [f64]) {
     let (h, hh) = result.split_at_mut(k + 1);
     // k-m "standard" de Boor iterations.
     h[0] = 1.0;
@@ -1230,6 +1282,22 @@ fn numpy_sincos(x: f64) -> (f64, f64) {
     )
 }
 
+/// `np.abs(complex128)`: numpy 2.5's scaled `m * sqrt(fma(q, q, 1))`,
+/// bit-identical including the fused multiply-add.
+pub(crate) fn np_abs(z: Complex64) -> f64 {
+    let x = z.re.abs();
+    let y = z.im.abs();
+    let (m, s) = if x >= y { (x, y) } else { (y, x) };
+    if m == 0.0 {
+        return 0.0;
+    }
+    if m.is_infinite() {
+        return f64::INFINITY;
+    }
+    let q = s / m;
+    m * q.mul_add(q, 1.0).sqrt()
+}
+
 /// The reference's `atan2`: the bit-exact UCRT port in `optimized::ucrt_atan2`
 /// on every platform, with the platform C library as the fallback for the
 /// operand classes the port declines.
@@ -1250,7 +1318,7 @@ fn numpy_sincos(x: f64) -> (f64, f64) {
 /// authoritative there too, for the reason recorded on `numpy_cos` -- the host's
 /// `ucrtbase.dll` is not one fixed implementation across machines.
 pub(crate) mod libm_atan2 {
-    /// The platform fallback: UCRT on Windows, the system libm elsewhere.
+    // The platform fallback: UCRT on Windows, the system libm elsewhere.
     #[cfg(target_os = "windows")]
     #[link(name = "ucrtbase", kind = "raw-dylib")]
     extern "C" {
@@ -1350,7 +1418,7 @@ pub(crate) fn np_cpow(a: Complex64, b: Complex64) -> Complex64 {
             return np_cmul(a, np_cmul(a, a));
         }
         if n0 > -100 && n0 < 100 {
-            let mut n = if n0 < 0 { -n0 } else { n0 };
+            let n = if n0 < 0 { -n0 } else { n0 };
             let mut acc = Complex64::new(1.0, 0.0);
             let mut mask = 1i64;
             let mut p = a;
@@ -1605,6 +1673,7 @@ pub(crate) struct AudioChannelFilters {
     pub audio2_filter: Vec<Complex64>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Filters {
     /// Full-spectrum RF highpass used for dropout detection (complex f64).
     pub frfhpf: Vec<Complex64>,
@@ -1639,6 +1708,33 @@ pub(crate) struct Filters {
     /// Full-spectrum EFM equalisation filter (complex f64), applied to the
     /// raw input FFT before the video filters.
     pub fefm: Vec<Complex64>,
+    /// 8.0 half-spectrum filters (first `blocklen/2 + 1` bins).
+    pub frfhpf_half: Vec<Complex64>,
+    pub rfvideo_half: Vec<Complex64>,
+    pub mtf_half: Vec<Complex64>,
+    /// PAL per-block audio-carrier notch (applied only when carriers present).
+    pub fcutpal_half: Option<Vec<Complex64>>,
+    /// PAL 3.75 MHz pilot bandpass (full spectrum, delay folded).
+    pub fvideo_pilot: Option<Vec<Complex64>>,
+    /// Zero-phase inverse-MTF chroma correction base (real values).
+    pub finverse_mtf_base: Vec<Complex64>,
+    /// Static zero-phase video EQ filter (ones when unused).
+    pub fvideo_eq: Vec<Complex64>,
+    /// 8.0 half-rate video stack, complex64 rows, `blocklen/4 + 1` bins each:
+    /// [FVideo, FVideo05, FVideoBurst, (FVideoPilot on PAL)].
+    pub fvideo_rfft32: Vec<Vec<rustfft::num_complex::Complex32>>,
+    /// Per-channel DC gain to restore after centring the block on blanking.
+    pub fvideo_rfft_dc: Vec<f32>,
+    pub fvideo_rfft_centre: f64,
+    /// EFM half-spectrum filter for the real inverse transform.
+    pub fefm_half: Vec<Complex64>,
+    /// Analog audio carrier frequencies [left, right] (PAL carrier-presence test).
+    pub audio_carrier_freqs: [f64; 2],
+    pub fdeemp: Vec<Complex64>,
+    pub femp: Vec<Complex64>,
+    /// Video LPF as used by the video filters (including the NTSC wobble notch).
+    pub fvideo_lpf: Vec<Complex64>,
+    pub fvideo_gd: Vec<Complex64>,
 }
 
 impl Filters {
@@ -1678,6 +1774,7 @@ fn check_nyquist(freq_hz_half: f64, edges: &[(&str, f64)]) -> Result<()> {
 }
 
 /// Filter delays measured from a synthetic signal (`computedelays`).
+#[derive(Clone)]
 pub(crate) struct Delays {
     /// Delay of the sync path in samples (used by VITS black-level RF metrics).
     pub video_sync: f64,
@@ -1688,6 +1785,7 @@ pub(crate) struct Delays {
 }
 
 /// Precomputed immutable decode configuration.
+#[derive(Clone)]
 pub struct DecoderSpec {
     /// The system's constants and filter parameters.
     pub(crate) sys: &'static SysTable,
@@ -1729,7 +1827,7 @@ pub struct DecoderSpec {
 
     pub(crate) dp_mtf_basemult: f64,
 
-    pub(crate) filters: Filters,
+    pub(crate) filters: Arc<Filters>,
     pub(crate) delays: Delays,
 
     /// Analog audio carrier frequencies (Hz), [left, right].
@@ -1748,6 +1846,32 @@ pub struct DecoderSpec {
     pub(crate) ntsc_color_notch: bool,
     pub(crate) mtf_mult: f64,
     pub(crate) mtf_offset: f64,
+    pub(crate) mtf_readout: bool,
+    pub(crate) mtf_servo: bool,
+    pub(crate) tolerant_speculation: bool,
+    pub(crate) exact_speculation: bool,
+    pub(crate) demod_threads_only: bool,
+    pub(crate) auto_deemp: bool,
+    pub(crate) auto_chroma: bool,
+    pub(crate) chroma_dg: bool,
+    pub(crate) calibration_frames: u64,
+    pub(crate) efm_demod: EfmDemodKind,
+    pub(crate) efm_conf: EfmConfMode,
+    pub(crate) efm_eq_taps: usize,
+    pub(crate) tbc_efm: bool,
+    /// 8.0 `inverse_mtf_log_at_fsc` (natural log of the base at fsc).
+    pub(crate) inverse_mtf_log_at_fsc: f64,
+    pub(crate) readout_rim_intensity: f64,
+    pub(crate) readout_ref_cutoff_hz: f64,
+    pub(crate) readout_ref_hz: f64,
+    pub(crate) readout_zero_fraction: f64,
+    pub(crate) readout_zero_min_hz: f64,
+    pub(crate) readout_max_boost_db: f64,
+    pub(crate) readout_chain_band_hz: (f64, f64),
+    pub(crate) deemp_strength: f64,
+    pub(crate) output_cvbs: bool,
+    pub(crate) cvbs_encoding: Option<crate::request::CvbsEncoding>,
+    pub(crate) cvbs_legacy_origin: bool,
 
     _private: (),
 }
@@ -1758,6 +1882,12 @@ impl DecoderSpec {
     pub fn new(request: &DecodeRequest) -> Result<Self> {
         let sys = SysTable::of(request.system);
 
+        if request.mtf_servo_reference == Some(MtfServoReference::Staircase) {
+            bail!("--mtf_servo_reference staircase is not ported to ld-decode-rust");
+        }
+        if request.vits_white_level {
+            bail!("--vits_white_level is not ported to ld-decode-rust");
+        }
         let freq = request.inputfreq;
         let freq_half = freq / 2.0;
         let freq_hz = freq * 1e6;
@@ -1783,6 +1913,8 @@ impl DecoderSpec {
         let mut video_bpf_low = sys.video_bpf_low;
         let mut video_bpf_high = sys.video_bpf_high;
         let mut video_lpf_freq = sys.video_lpf_freq;
+        let mut video_lpf_order = sys.video_lpf_order;
+        let mut audio_filterwidth = sys.audio_filterwidth;
         let mut mtf_basemult = sys.mtf_basemult;
         if request.lowband {
             // `FilterParams_*_lowband` is a copy of `FilterParams_*` with
@@ -1797,6 +1929,8 @@ impl DecoderSpec {
                 "video_bpf_low" => video_bpf_low = value,
                 "video_bpf_high" => video_bpf_high = value,
                 "video_lpf_freq" => video_lpf_freq = value,
+                "video_lpf_order" => video_lpf_order = value.max(1.0) as usize,
+                "audio_filterwidth" => audio_filterwidth = value,
                 other => {
                     tracing::warn!(key = other, "ignoring unknown decoder param override");
                 }
@@ -1813,7 +1947,7 @@ impl DecoderSpec {
         if deemp_high > 0.0 {
             deemp[0] = 1.0 / (deemp_high * 1e6);
         }
-        let deemp_strength = request.deemp_str;
+        let deemp_strength = request.deemp_str.unwrap_or(sys.default_deemp_strength);
 
         check_nyquist(
             freq_hz_half,
@@ -1832,13 +1966,17 @@ impl DecoderSpec {
 
         let (filters, lpf_f64, femp_f64) = compute_filters(
             sys,
+            freq,
             freq_half,
             freq_hz,
             freq_hz_half,
+            fps,
             blocklen,
             video_bpf_low,
             video_bpf_high,
             video_lpf_freq,
+            video_lpf_order,
+            audio_filterwidth,
             deemp,
             deemp_strength,
             request.ntsc_color_notch,
@@ -1857,6 +1995,11 @@ impl DecoderSpec {
             &femp_f64,
         );
 
+        let inverse_mtf_log_at_fsc = {
+            let fsc_bin = (sys.fsc_mhz * 1e6 * blocklen as f64 / freq_hz).round() as usize;
+            let base = &filters.finverse_mtf_base;
+            if fsc_bin < base.len() { numpy_log(np_abs(base[fsc_bin])) } else { 0.0 }
+        };
         Ok(Self {
             sys,
             freq,
@@ -1889,7 +2032,7 @@ impl DecoderSpec {
             blockcut_end,
             blocksize,
             dp_mtf_basemult: mtf_basemult,
-            filters,
+            filters: Arc::new(filters),
             delays,
             audio_lfreq,
             audio_rfreq,
@@ -1902,6 +2045,32 @@ impl DecoderSpec {
             ntsc_color_notch: request.ntsc_color_notch,
             mtf_mult: request.mtf_level,
             mtf_offset: request.mtf_offset,
+            mtf_readout: sys.mtf_readout,
+            mtf_servo: request.mtf_servo,
+            tolerant_speculation: request.tolerant_speculation,
+            exact_speculation: request.exact_speculation,
+            demod_threads_only: request.demod_threads_only,
+            auto_deemp: request.auto_deemp,
+            auto_chroma: request.auto_chroma,
+            chroma_dg: request.chroma_dg,
+            calibration_frames: request.calibration_frames,
+            efm_demod: request.efm_demod,
+            efm_conf: request.efm_conf,
+            efm_eq_taps: request.efm_eq_taps,
+            tbc_efm: request.tbc_efm
+                || std::env::var("LDDECODE_TBC_EFM").map(|v| v == "1").unwrap_or(false),
+            inverse_mtf_log_at_fsc,
+            readout_rim_intensity: sys.readout_rim_intensity,
+            readout_ref_cutoff_hz: sys.readout_ref_cutoff_hz,
+            readout_ref_hz: sys.readout_ref_hz,
+            readout_zero_fraction: sys.readout_zero_fraction,
+            readout_zero_min_hz: sys.readout_zero_min_hz,
+            readout_max_boost_db: sys.readout_max_boost_db,
+            readout_chain_band_hz: sys.readout_chain_band_hz,
+            deemp_strength,
+            output_cvbs: request.output_cvbs,
+            cvbs_encoding: request.cvbs_encoding,
+            cvbs_legacy_origin: request.cvbs_legacy_origin,
             _private: (),
         })
     }
@@ -1911,12 +2080,22 @@ impl DecoderSpec {
         (self.freq_hz / (self.sys_fps * 2.0)) as usize + 1
     }
 
-    /// Samples read per field (port of `LDdecode.readlen` for NTSC).
+    /// Samples read per field (port of 8.0 `LDdecode.readlen`).
     pub fn readlen(&self) -> usize {
         if self.sys.pal {
-            self.linelen * 400
+            self.linelen * 340
         } else {
-            ((self.linelen * 350) / 16384) * 16384
+            ((self.linelen * 300) / 16384) * 16384
+        }
+    }
+
+    /// Samples read for the first field / unanchored re-acquisition (port of
+    /// 8.0 `LDdecode.readlen_first`).
+    pub fn readlen_first(&self) -> usize {
+        if self.sys.pal {
+            self.linelen * 625
+        } else {
+            ((self.linelen * 525) / 16384) * 16384
         }
     }
 
@@ -1947,6 +2126,477 @@ impl DecoderSpec {
     pub(crate) fn rotdelay(&self) -> i64 {
         self.delays.video_rot
     }
+
+    /// Port of `RFDecode.scaled_mtf_level` (8.0): the exponent/model level
+    /// for a decoder MTF level under the current MTF model.
+    pub(crate) fn scaled_mtf_level(&self, mtf_level: f64) -> f64 {
+        if self.mtf_readout {
+            mtf_level * self.mtf_mult + self.mtf_offset
+        } else {
+            (mtf_level * self.mtf_mult + self.mtf_offset) * self.dp_mtf_basemult
+        }
+    }
+
+    /// Port of `RFDecode._readout_chain` (8.0): the compensated view of the
+    /// pre-demod chain (RF band-pass + notches) across the chain band.
+    fn readout_chain(&self) -> Vec<f64> {
+        let chain: Vec<f64> = self.filters.rfvideo_half.iter().map(|&v| np_abs(v)).collect();
+        let (lo_hz, hi_hz) = self.readout_chain_band_hz;
+        let n = chain.len();
+        let bin_hz = self.freq_hz / self.blocklen as f64;
+        let freqs: Vec<f64> = (0..n).map(|k| k as f64 * bin_hz).collect();
+        let refv = np_interp_scalar(self.readout_ref_hz, &freqs, &chain);
+        let taper = 0.4e6;
+        let edge_lo = np_interp_scalar(lo_hz, &freqs, &chain);
+        let edge_hi = np_interp_scalar(hi_hz, &freqs, &chain);
+        let mut out = Vec::with_capacity(n);
+        for k in 0..n {
+            let f = freqs[k];
+            if f < lo_hz || f > hi_hz {
+                let dist = (lo_hz - f).max(f - hi_hz).clamp(0.0, taper);
+                let w = 0.5 + 0.5 * numpy_cos(PI * dist / taper);
+                let edge = if f < lo_hz { edge_lo } else { edge_hi };
+                out.push(numpy_exp(
+                    w * numpy_log(edge.max(1e-12))
+                        + (1.0 - w) * numpy_log(refv.max(1e-12)),
+                ));
+            } else {
+                out.push(chain[k]);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn default_levels(&self) -> CalibLevels {
+        CalibLevels::defaults(self.sys)
+    }
+
+    /// Port of `RFDecode.mtf_response_at` (8.0): the pre-demod MTF
+    /// compensation over the positive half spectrum for a scaled level.
+    pub(crate) fn mtf_response_at(&self, scaled_level: f64) -> Vec<Complex64> {
+        let base = &self.filters.mtf_half;
+        if !self.mtf_readout {
+            if base.iter().all(|v| v.im == 0.0) {
+                // PAL: rf_zero_phase made MTF float64-real, so Python's
+                // `base ** level` is real power, not complex cpow. numpy's
+                // fast scalar power special-cases 0.5 to sqrt.
+                return base
+                    .iter()
+                    .map(|v| {
+                        let p = if scaled_level == 0.5 {
+                            v.re.sqrt()
+                        } else {
+                            numpy_pow(v.re, scaled_level)
+                        };
+                        Complex64::new(p, 0.0)
+                    })
+                    .collect();
+            }
+            return base
+                .iter()
+                .map(|&v| np_cpow(v, Complex64::new(scaled_level, 0.0)))
+                .collect();
+        }
+        if scaled_level <= 0.0 {
+            return vec![Complex64::new(1.0, 0.0); base.len()];
+        }
+        let cutoff = self.readout_ref_cutoff_hz / scaled_level;
+        let bin_hz = self.freq_hz / self.blocklen as f64;
+        let freqs: Vec<f64> = (0..base.len()).map(|k| k as f64 * bin_hz).collect();
+        let chain = self.readout_chain();
+        let comp = readout_compensation(
+            &freqs,
+            cutoff,
+            self.readout_ref_hz,
+            self.readout_zero_fraction,
+            self.readout_max_boost_db,
+            self.readout_rim_intensity,
+            Some(&chain),
+            self.readout_zero_min_hz,
+        );
+        comp.into_iter().map(|v| Complex64::new(v as f64, 0.0)).collect()
+    }
+
+    /// Port of `RFDecode.recompute_fvideo` (8.0): rebuild FVideo (and the
+    /// single-precision half-rate stack) for the current inverse-MTF
+    /// strength and dynamic video EQ.
+    pub(crate) fn recompute_fvideo(&mut self, imtf_strength: f64, veq: Option<&[(f64, f64)]>) {
+        let blocklen = self.blocklen;
+        let freq_hz = self.freq_hz;
+        let freq_hz_half = self.freq_hz_half;
+        let strength = Complex64::new(self.deemp_strength, 0.0);
+        let filters = Arc::make_mut(&mut self.filters);
+        let mut fvideo: Vec<Complex64> = filters
+            .fvideo_lpf
+            .iter()
+            .zip(&filters.fdeemp)
+            .map(|(&a, &b)| np_cmul(a, np_cpow(b, strength)))
+            .collect();
+        if imtf_strength != 0.0 {
+            let exponent = Complex64::new(imtf_strength, 0.0);
+            for (v, &base) in fvideo.iter_mut().zip(&filters.finverse_mtf_base) {
+                *v = np_cmul(*v, np_cpow(base, exponent));
+            }
+        }
+        if let Some(points) = veq.filter(|p| !p.is_empty()) {
+            let feq = build_video_eq(Some(points), freq_hz, blocklen, freq_hz_half);
+            for (v, &e) in fvideo.iter_mut().zip(&feq) {
+                *v = np_cmul(*v, e);
+            }
+        }
+        for (v, &gd) in fvideo.iter_mut().zip(&filters.fvideo_gd) {
+            *v = np_cmul(*v, gd);
+        }
+        filters.fvideo[0] = fvideo;
+        rebuild_video_stack(filters, self.sys.pal, blocklen, self.sys.ire0);
+    }
+
+    /// Port of `RFDecode.inverse_mtf_log_db` (8.0).
+    pub(crate) fn inverse_mtf_log_db(&self, freq_hz: f64) -> f64 {
+        let base = &self.filters.finverse_mtf_base;
+        let index = (freq_hz * self.blocklen as f64 / self.freq_hz).round();
+        if index < 0.0 || index as usize >= base.len() {
+            return 0.0;
+        }
+        let v = np_abs(base[index as usize]);
+        20.0 * v.log10()
+    }
+
+    /// Port of `RFDecode.inverse_mtf_log_at_fsc` (natural log of base at fsc).
+    pub(crate) fn inverse_mtf_log_at_fsc(&self) -> f64 {
+        self.inverse_mtf_log_at_fsc
+    }
+
+    /// Port of `RFDecode.inverse_mtf_2t_peak_gain` (8.0).
+    pub(crate) fn inverse_mtf_2t_peak_gain(&self, strength: f64) -> f64 {
+        let key = (strength * 1e6).round() / 1e6;
+        if key == 0.0 {
+            return 1.0;
+        }
+        let had_s = if self.sys.pal { 200e-9 } else { 250e-9 };
+        let n = ((2.0 * had_s * self.freq_hz).round() as usize).max(4);
+        let mut pulse = vec![0.0f64; self.blocklen];
+        for i in 0..n {
+            pulse[i] = 0.5 * (1.0 - numpy_cos(TAU * i as f64 / n as f64));
+        }
+        let spec: Vec<Complex64> = crate::ffi_ducc::fft(&pulse
+            .iter()
+            .map(|&v| Complex64::new(v, 0.0))
+            .collect::<Vec<_>>());
+        let exponent = Complex64::new(key, 0.0);
+        let prod: Vec<Complex64> = spec
+            .iter()
+            .zip(&self.filters.finverse_mtf_base)
+            .map(|(&s, &b)| np_cmul(s, np_cpow(b, exponent)))
+            .collect();
+        let out = crate::ffi_ducc::ifft(&prod);
+        let mx = out.iter().map(|c| c.re).fold(f64::NEG_INFINITY, f64::max);
+        mx / pulse.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// Port of `RFDecode.video_eq_2t_peak_gain` (8.0).
+    pub(crate) fn video_eq_2t_peak_gain(&self, points: Option<&[(f64, f64)]>) -> f64 {
+        let Some(points) = points else { return 1.0 };
+        if points.is_empty() {
+            return 1.0;
+        }
+        let had_s = if self.sys.pal { 200e-9 } else { 250e-9 };
+        let n = ((2.0 * had_s * self.freq_hz).round() as usize).max(4);
+        let mut pulse = vec![0.0f64; self.blocklen];
+        for i in 0..n {
+            pulse[i] = 0.5 * (1.0 - numpy_cos(TAU * i as f64 / n as f64));
+        }
+        let spec = crate::ffi_ducc::fft(&pulse
+            .iter()
+            .map(|&v| Complex64::new(v, 0.0))
+            .collect::<Vec<_>>());
+        let feq = build_video_eq(Some(points), self.freq_hz, self.blocklen, self.freq_hz_half);
+        let prod: Vec<Complex64> = spec.iter().zip(&feq).map(|(&s, &e)| np_cmul(s, e)).collect();
+        let out = crate::ffi_ducc::ifft(&prod);
+        let mx = out.iter().map(|c| c.re).fold(f64::NEG_INFINITY, f64::max);
+        mx / pulse.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// Port of `dsp.readout_cutoff_from_tilt` (8.0).
+    pub(crate) fn readout_cutoff_from_tilt(&self, ratio: f64, f_lo: f64, f_hi: f64) -> Option<f64> {
+        if !ratio.is_finite() || ratio <= 1.0 {
+            return None;
+        }
+        let table = crate::optimized::sinc::readout_otf_table_023();
+        let tilt = |fc: f64| -> f64 {
+            readout_otf_scalar(f_lo, fc, &table)
+                / readout_otf_scalar(f_hi, fc, &table).max(1e-12)
+        };
+        let mut lo = f_hi * 1.0001;
+        let mut hi = f_hi * 50.0;
+        if tilt(hi) > ratio || tilt(lo) < ratio {
+            return None;
+        }
+        for _ in 0..60 {
+            let mid = (lo * hi).sqrt();
+            if tilt(mid) > ratio {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some((lo * hi).sqrt())
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// 8.0 filter helpers: readout OTF/compensation, inverse-MTF base, video EQ
+// ---------------------------------------------------------------------------
+
+/// Port of `dsp.get_fmax` + `dsp.compute_mtf` for cavframe 0 (the only use).
+fn compute_mtf_single(freq_hz: f64, fps: f64) -> f64 {
+    let cavframe = 0.0f64;
+    let laser = 780.0f64;
+    let na = 0.52f64;
+    let loc = 0.055 + ((cavframe / 54000.0) * 0.090);
+    let fmax = (2.0 * na / (laser / 1000.0)) * (2.0 * PI * fps) * loc;
+    let freq_mhz = freq_hz / 1_000_000.0;
+    if freq_mhz > fmax {
+        return 0.0;
+    }
+    let r = freq_mhz / fmax;
+    (2.0 / PI) * (r.acos() - (r * (1.0 - (r * r)).sqrt()))
+}
+
+/// numpy `np.interp(x, xp, fp)` for a scalar x (linear, clamped ends).
+fn np_interp_scalar(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
+    if x <= xp[0] {
+        return fp[0];
+    }
+    if x >= xp[xp.len() - 1] {
+        return fp[fp.len() - 1];
+    }
+    let j = xp.partition_point(|&v| v <= x) - 1;
+    let (x0, x1) = (xp[j], xp[j + 1]);
+    let (f0, f1) = (fp[j], fp[j + 1]);
+    let slope = (f1 - f0) / (x1 - x0);
+    slope * (x - x0) + f0
+}
+
+/// numpy `np.interp(x, xp, fp, right=0.0)` for a scalar x with x >= xp[0].
+fn np_interp_scalar_right0(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
+    if x > xp[xp.len() - 1] {
+        return 0.0;
+    }
+    if x <= xp[0] {
+        return fp[0];
+    }
+    let j = xp.partition_point(|&v| v <= x) - 1;
+    let (x0, x1) = (xp[j], xp[j + 1]);
+    let (f0, f1) = (fp[j], fp[j + 1]);
+    let slope = (f1 - f0) / (x1 - x0);
+    slope * (x - x0) + f0
+}
+
+/// Port of `dsp.readout_otf` for scalar freq (rim intensity 0.23 table).
+fn readout_otf_scalar(freq_hz: f64, cutoff_hz: f64, table: &[f64]) -> f64 {
+    // s = arange(257) / 256
+    let x = freq_hz.abs() / cutoff_hz;
+    if x > 1.0 {
+        return 0.0;
+    }
+    let idx = (x * 256.0).floor();
+    let mut j = idx.clamp(0.0, 255.0) as usize;
+    // np.interp finds the interval with xp[j] <= x < xp[j+1]; guard rounding.
+    while j > 0 && x < j as f64 / 256.0 {
+        j -= 1;
+    }
+    while j < 255 && x >= (j + 1) as f64 / 256.0 {
+        j += 1;
+    }
+    let s0 = j as f64 / 256.0;
+    let s1 = (j + 1) as f64 / 256.0;
+    let slope = (table[j + 1] - table[j]) / (s1 - s0);
+    slope * (x - s0) + table[j]
+}
+
+/// Port of `dsp.readout_compensation` (8.0).
+#[allow(clippy::too_many_arguments)]
+fn readout_compensation(
+    freq_hz: &[f64],
+    cutoff_hz: f64,
+    ref_hz: f64,
+    zero_fraction: f64,
+    max_boost_db: f64,
+    _rim_intensity: f64,
+    chain: Option<&[f64]>,
+    zero_min_hz: f64,
+) -> Vec<f64> {
+    let table = crate::optimized::sinc::readout_otf_table_023();
+    let n = freq_hz.len();
+    let h_ref = readout_otf_scalar(ref_hz, cutoff_hz, &table);
+    if h_ref <= 0.0 {
+        return vec![1.0; n];
+    }
+    let mut h: Vec<f64> = freq_hz
+        .iter()
+        .map(|&f| readout_otf_scalar(f.abs(), cutoff_hz, &table) / h_ref)
+        .collect();
+    if let Some(chain) = chain {
+        let chain_ref = np_interp_scalar(ref_hz, freq_hz, chain);
+        if chain_ref > 0.0 {
+            for i in 0..n {
+                h[i] = h[i] * chain[i] / chain_ref;
+            }
+        }
+    }
+    let zero = (zero_fraction * cutoff_hz).max(zero_min_hz);
+    let eps = numpy_pow(10.0, -max_boost_db / 10.0) / 4.0;
+    let comp_ref = 1.0 / (1.0 + eps);
+    (0..n)
+        .map(|i| {
+            let f = freq_hz[i].abs();
+            let target = ((zero - f) / (zero - ref_hz)).max(0.0);
+            let c = target * h[i] / (h[i] * h[i] + eps);
+            c / comp_ref
+        })
+        .collect()
+}
+
+/// PCHIP slopes (scipy `PchipInterpolator._find_derivatives`).
+fn pchip_slopes(x: &[f64], y: &[f64]) -> Vec<f64> {
+    let n = x.len();
+    let mut d = vec![0.0f64; n];
+    let hk: Vec<f64> = (0..n - 1).map(|i| x[i + 1] - x[i]).collect();
+    let mk: Vec<f64> = (0..n - 1).map(|i| (y[i + 1] - y[i]) / hk[i]).collect();
+    if n == 2 {
+        d[0] = mk[0];
+        d[1] = mk[0];
+        return d;
+    }
+    let sgn = |v: f64| -> f64 {
+        if v > 0.0 {
+            1.0
+        } else if v < 0.0 {
+            -1.0
+        } else {
+            0.0
+        }
+    };
+    let edge = |h0: f64, h1: f64, m0: f64, m1: f64| -> f64 {
+        let dd = ((2.0 * h0 + h1) * m0 - h0 * m1) / (h0 + h1);
+        if sgn(dd) != sgn(m0) {
+            0.0
+        } else if sgn(m0) != sgn(m1) && dd.abs() > 3.0 * m0.abs() {
+            3.0 * m0
+        } else {
+            dd
+        }
+    };
+    for k in 1..n - 1 {
+        let (m0, m1) = (mk[k - 1], mk[k]);
+        if sgn(m1) != sgn(m0) || m1 == 0.0 || m0 == 0.0 {
+            d[k] = 0.0;
+        } else {
+            let w1 = 2.0 * hk[k] + hk[k - 1];
+            let w2 = hk[k] + 2.0 * hk[k - 1];
+            let whmean = (w1 / m0 + w2 / m1) / (w1 + w2);
+            d[k] = 1.0 / whmean;
+        }
+    }
+    d[0] = edge(hk[0], hk[1], mk[0], mk[1]);
+    d[n - 1] = edge(hk[n - 2], hk[n - 3], mk[n - 2], mk[n - 3]);
+    d
+}
+
+/// Evaluate the PCHIP cubic Hermite polynomial (scipy CubicHermiteSpline
+/// coefficient layout, PPoly Horner evaluation).
+fn pchip_eval(x: &[f64], y: &[f64], xq: &[f64], out: &mut [f64]) {
+    let d = pchip_slopes(x, y);
+    let mut j = 0usize;
+    let last = x.len() - 2;
+    for (i, &xx) in xq.iter().enumerate() {
+        if xx < x[0] || xx > x[x.len() - 1] {
+            out[i] = f64::NAN;
+            continue;
+        }
+        while j < last && xx >= x[j + 1] {
+            j += 1;
+        }
+        let dx = x[j + 1] - x[j];
+        let slope = (y[j + 1] - y[j]) / dx;
+        let t = (d[j] + d[j + 1] - 2.0 * slope) / dx;
+        let c0 = t / dx;
+        let c1 = (slope - d[j]) / dx - t;
+        let c2 = d[j];
+        let c3 = y[j];
+        let z = xx - x[j];
+        out[i] = ((c0 * z + c1) * z + c2) * z + c3;
+    }
+}
+
+/// Port of `dsp.video_eq_db` (8.0).
+fn video_eq_db(points: &[(f64, f64)], freq_hz: &[f64], top_hz: f64) -> Vec<f64> {
+    let f: Vec<f64> = freq_hz.iter().map(|&v| v.abs().clamp(0.0, top_hz)).collect();
+    if points.is_empty() {
+        return vec![0.0; f.len()];
+    }
+    let mut xs = Vec::with_capacity(points.len() + 3);
+    let mut ys = Vec::with_capacity(points.len() + 3);
+    xs.push(0.0);
+    ys.push(0.0);
+    for &(fx, gy) in points {
+        xs.push(fx);
+        ys.push(gy);
+    }
+    xs.push(points[points.len() - 1].0 + 0.5e6);
+    ys.push(0.0);
+    xs.push(top_hz);
+    ys.push(0.0);
+    let mut out = vec![0.0f64; f.len()];
+    pchip_eval(&xs, &ys, &f, &mut out);
+    for v in &mut out {
+        if v.is_nan() {
+            *v = 0.0;
+        }
+    }
+    out
+}
+
+/// Port of `RFDecode.build_video_eq` (8.0): zero-phase magnitude EQ.
+pub(crate) fn video_eq_db_scalar(points: &[(f64, f64)], freq_hz: f64, top_hz: f64) -> f64 {
+    video_eq_db(points, &[freq_hz], top_hz)[0]
+}
+
+fn build_video_eq(points: Option<&[(f64, f64)]>, freq_hz: f64, blocklen: usize, top_hz: f64) -> Vec<Complex64> {
+    let freq_array: Vec<f64> = (0..blocklen)
+        .map(|k| {
+            let f = k as f64 * freq_hz / blocklen as f64;
+            if k <= blocklen / 2 {
+                f
+            } else {
+                (k as f64 - blocklen as f64).abs() * freq_hz / blocklen as f64
+            }
+        })
+        .collect();
+    match points {
+        None => vec![Complex64::new(1.0, 0.0); blocklen],
+        Some(pts) if pts.is_empty() => vec![Complex64::new(1.0, 0.0); blocklen],
+        Some(pts) => {
+            let db = video_eq_db(pts, &freq_array, top_hz);
+            db.into_iter()
+                .map(|d| Complex64::new(numpy_pow(10.0, d / 20.0), 0.0))
+                .collect()
+        }
+    }
+}
+
+static NTSC_FVIDEO_EQ_BYTES: &[u8] = include_bytes!("optimized/data/ntsc_fvideo_eq.f64");
+
+fn embedded_ntsc_video_eq(blocklen: usize, freq_hz: f64) -> Vec<Complex64> {
+    assert_eq!(blocklen, 32768);
+    assert_eq!(freq_hz, 40_000_000.0);
+    assert_eq!(NTSC_FVIDEO_EQ_BYTES.len(), blocklen * 8);
+    NTSC_FVIDEO_EQ_BYTES
+        .chunks_exact(8)
+        .map(|b| Complex64::new(f64::from_le_bytes(b.try_into().unwrap()), 0.0))
+        .collect()
 }
 
 /// Build the whole filter bank (port of `RFDecode.computevideofilters` plus
@@ -1964,8 +2614,9 @@ fn compute_audio_filters(
     blocklen: usize,
     audio_lfreq: f64,
     audio_rfreq: f64,
+    audio_filterwidth: f64,
 ) -> ([AudioChannelFilters; 2], usize) {
-    let apass = sys.audio_filterwidth;
+    let apass = audio_filterwidth;
     let afilt_len = sys.audio_filterorder;
 
     let build = |center_freq: f64| -> AudioChannelFilters {
@@ -1986,7 +2637,7 @@ fn compute_audio_filters(
         let filt1: Vec<Complex64> = filt1_64
             .iter()
             .zip(&sliced_hilbert)
-            .map(|(&v, &h)| Complex64::new(v.re * h, v.im * h))
+            .map(|(&v, &h)| np_cmul(v, Complex64::new(h, 0.0)))
             .collect();
 
         // Stage 2: 20 kHz-ish LPF and de-emphasis, both at the stage-1 rate.
@@ -2020,10 +2671,14 @@ fn compute_audio_filters(
 /// Port of `RFDecode.computeefmfilter` (the inline core.py version, whose
 /// interpolation nodes span 0..1.9 MHz) times the super-Gaussian bandpass
 /// applied in `computefilters`: the EFM equalisation filter.
-fn compute_fefm(freq_hz: f64, blocklen: usize) -> Vec<Complex64> {
+fn compute_fefm(freq_hz: f64, blocklen: usize, pal: bool) -> Vec<Complex64> {
     let top_freq = 1.9e6;
     let freqs: Vec<f64> = (0..11).map(|i| i as f64 * top_freq / 10.0).collect();
-    let amp = [0.0, 0.215, 0.41, 0.73, 0.98, 1.03, 0.99, 0.81, 0.59, 0.42, 0.0];
+    let amp: Vec<f64> = if pal {
+        vec![0.0, 0.45, 0.75, 0.95, 1.03, 1.0, 0.9, 0.75, 0.55, 0.35, 0.0]
+    } else {
+        vec![0.0, 0.215, 0.41, 0.73, 0.98, 1.03, 0.99, 0.81, 0.59, 0.42, 0.0]
+    };
     let phase: Vec<f64> = [0.0, -0.92, -1.03, -1.11, -1.2, -1.2, -1.2, -1.2, -1.05, -0.95, -0.8]
         .iter()
         .map(|&p| p * 1.25)
@@ -2045,11 +2700,12 @@ fn compute_fefm(freq_hz: f64, blocklen: usize) -> Vec<Complex64> {
     // The reference hard-codes the 40 MHz Nyquist (20 MHz); here it follows the
     // input rate, which is the same value at 40 MHz and keeps the 20 kHz-1.6 MHz
     // band put at any other rate.
-    let bpf = gen_bpf_supergauss(20000.0, 1600000.0, 60, freq_hz / 2.0, blocklen);
+    let sghigh = if pal { 1750000.0 } else { 1600000.0 };
+    let bpf = gen_bpf_supergauss(20000.0, sghigh, 60, 20000000.0, blocklen);
     if let Some(dir) = std::env::var_os("LD_DUMP_GD") {
         use std::io::Write;
         let d = dir.to_string_lossy().into_owned();
-        let mut wf = |name: &str, v: &[f64]| {
+        let wf = |name: &str, v: &[f64]| {
             if let Ok(mut f) = std::fs::File::create(format!("{}{}", d, name)) {
                 let mut out = Vec::with_capacity(v.len() * 8);
                 for x in v {
@@ -2069,78 +2725,74 @@ fn compute_fefm(freq_hz: f64, blocklen: usize) -> Vec<Complex64> {
     coeffs
 }
 
+/// Build the 8.0 half-rate single-precision video stack (complex64 rows,
+/// `blocklen/4 + 1` bins) with the discriminator rate correction.
+fn make_video_rfft32(stack: &[Vec<Complex64>], blocklen: usize) -> Vec<Vec<rustfft::num_complex::Complex32>> {
+    let nh = blocklen / 4 + 1;
+    let correction: Vec<Complex64> = (0..nh)
+        .map(|k| {
+            let theta = PI * k as f64 / blocklen as f64;
+            let (sn, cs) = numpy_sincos(theta);
+            let mut q = Complex64::new(2.0, 2.0 * sn / cs);
+            if k == nh - 1 {
+                q.re /= 2.0;
+                q.im /= 2.0;
+            }
+            q
+        })
+        .collect();
+    stack
+        .iter()
+        .map(|row| {
+            (0..nh)
+                .map(|k| {
+                    let v = np_cmul(row[k], correction[k]);
+                    rustfft::num_complex::Complex32::new(v.re as f32, v.im as f32)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Rebuild `fvideo_rfft32` / `fvideo_rfft_dc` from a Filters' video rows.
+fn rebuild_video_stack(filters: &mut Filters, pal: bool, blocklen: usize, centre: f64) {
+    let nr = blocklen / 2 + 1;
+    let mut stack: Vec<Vec<Complex64>> = filters.fvideo.iter().take(3)
+        .map(|row| row[..nr].to_vec())
+        .collect();
+    if pal {
+        if let Some(fp) = &filters.fvideo_pilot {
+            stack.push(fp[..nr].to_vec());
+        }
+    }
+    filters.fvideo_rfft_dc = stack.iter().map(|row| (row[0].re * centre) as f32).collect();
+    filters.fvideo_rfft32 = make_video_rfft32(&stack, blocklen);
+    filters.fvideo_rfft_centre = centre;
+}
+
 fn compute_filters(
     sys: &SysTable,
+    _freq: f64,
     freq_half: f64,
     freq_hz: f64,
     freq_hz_half: f64,
+    fps: f64,
     blocklen: usize,
     video_bpf_low: f64,
     video_bpf_high: f64,
     video_lpf_freq: f64,
+    video_lpf_order: usize,
+    audio_filterwidth: f64,
     deemp: [f64; 2],
     deemp_strength: f64,
     ntsc_color_notch: bool,
 ) -> Result<(Filters, Vec<Complex64>, Vec<Complex64>)> {
+    let rfft_len = blocklen / 2 + 1;
+
     // RF highpass for dropout detection.
     let frfhpf = butter_ba(1, &[DP_VIDEO_HPF_FREQ / 1e6 / freq_half], FilterBandType::Highpass)?;
-    if std::env::var_os("LD_DUMP_BA").is_some() {
-        let hp = butter_ba(
-            DP_VIDEO_BPF_LOW_ORDER,
-            &[video_bpf_low / freq_hz_half],
-            FilterBandType::Highpass,
-        )?;
-        let lp = butter_ba(
-            DP_VIDEO_BPF_HIGH_ORDER,
-            &[video_bpf_high / freq_hz_half],
-            FilterBandType::Lowpass,
-        )?;
-        let frfhpf_d = butter_ba(1, &[DP_VIDEO_HPF_FREQ / 1e6 / freq_half], FilterBandType::Highpass)?;
-        let video_lpf_d = butter_ba(
-            DP_VIDEO_LPF_ORDER,
-            &[DP_VIDEO_LPF_FREQ / freq_hz_half],
-            FilterBandType::Lowpass,
-        )?;
-        let notch_d = |center: f64| {
-            butter_ba(
-                DP_AUDIO_NOTCHORDER,
-                &[
-                    (center - DP_AUDIO_NOTCHWIDTH) / freq_hz_half,
-                    (center + DP_AUDIO_NOTCHWIDTH) / freq_hz_half,
-                ],
-                FilterBandType::Bandstop,
-            )
-            .unwrap()
-        };
-        let nl = notch_d((1e6 * SYS_FSC_MHZ / 227.5) * 146.25);
-        let nr = notch_d((1e6 * SYS_FSC_MHZ / 227.5) * 178.75);
-        let mut s = String::new();
-        use std::fmt::Write as _;
-        let mut sec = |name: &str, ba: &(Vec<f64>, Vec<f64>)| {
-            let _ = writeln!(s, "{}_b", name);
-            for v in &ba.0 {
-                let _ = writeln!(s, "{:.17e}", v);
-            }
-            let _ = writeln!(s, "{}_a", name);
-            for v in &ba.1 {
-                let _ = writeln!(s, "{:.17e}", v);
-            }
-        };
-        sec("frfhpf", &frfhpf_d);
-        sec("hp", &hp);
-        sec("lp", &lp);
-        sec("vlpf", &video_lpf_d);
-        sec("notchl", &nl);
-        sec("notchr", &nr);
-        if let Some(p) = std::env::var_os("LD_DUMP_BA") {
-            std::fs::write(p, s).ok();
-        }
-    }
     let frfhpf_fft = filtfft(&frfhpf.0, &frfhpf.1, blocklen);
-    // 7.4.0: the dropout detector works on the half spectrum.
-    // Python: `SF["Frfhpf_rfft"] = SF["Frfhpf"][:blocklen // 2 + 1]`.
-    let rfft_len = blocklen / 2 + 1;
-    let frfhpf_rfft = frfhpf_fft[..rfft_len].to_vec();
+    let frfhpf_half = frfhpf_fft[..rfft_len].to_vec();
 
     // MTF compensation filter: two poles symmetric about freq_half.
     let mtf_polef_lo = sys.mtf_freq / freq_half;
@@ -2149,7 +2801,7 @@ fn compute_filters(
     let mtf_ba = zpk2tf_poles(to_z(mtf_polef_lo), to_z(mtf_polef_hi));
     let mut mtf = filtfft(&mtf_ba.0, &mtf_ba.1, blocklen);
 
-    // RF video bandpass as a split highpass (low edge) + lowpass (high edge).
+    // RF video bandpass: split highpass (low edge) + lowpass (high edge).
     let rfvideo_hp = butter_ba(
         sys.video_bpf_low_order,
         &[video_bpf_low / freq_hz_half],
@@ -2162,31 +2814,14 @@ fn compute_filters(
     )?;
     let mut rfvideo = filtfft(&rfvideo_hp.0, &rfvideo_hp.1, blocklen);
     let rfvideo_lp_fft = filtfft(&rfvideo_lp.0, &rfvideo_lp.1, blocklen);
-    if let Some(p) = std::env::var_os("LD_DUMP_BA") {
-        let base = p.to_string_lossy().into_owned();
-        for (suffix, data) in [
-            ("_hp_fft.bin", &rfvideo),
-            ("_lp_fft.bin", &rfvideo_lp_fft),
-        ] {
-            let mut bytes = Vec::with_capacity(data.len() * 16);
-            for v in data {
-                bytes.extend_from_slice(&v.re.to_le_bytes());
-                bytes.extend_from_slice(&v.im.to_le_bytes());
-            }
-            std::fs::write(format!("{}{}", base, suffix), bytes).ok();
-        }
-    }
     for (a, &b) in rfvideo.iter_mut().zip(&rfvideo_lp_fft) {
         *a = np_cmul(*a, b);
     }
 
-    // Audio notch filters: the analog audio carriers bleed into the RF video
-    // band on NTSC Laserdiscs. On PAL they sit inside the video FM lower
-    // sideband, which the notches would bite into; ld-decode only applies
-    // them per block when the carriers are present, and they are left out
-    // here.
+    // Audio notch filters for the analog audio carriers.
     let (audio_lfreq, audio_rfreq) = sys.audio_freqs();
-    if !sys.pal {
+    let mut fcutpal: Option<Vec<Complex64>> = None;
+    {
         let notch = |center: f64| -> Result<Vec<Complex64>> {
             let (lo, hi) = (
                 (center - sys.audio_notchwidth) / freq_hz_half,
@@ -2197,43 +2832,48 @@ fn compute_filters(
         };
         let cut_left = notch(audio_lfreq)?;
         let cut_right = notch(audio_rfreq)?;
-        // Python: `SF["RFVideo"] *= SF["Fcutl"] * SF["Fcutr"]` (left-assoc).
         let combined: Vec<Complex64> = cut_left
             .iter()
             .zip(&cut_right)
             .map(|(&l, &r)| np_cmul(l, r))
             .collect();
-        for (a, &b) in rfvideo.iter_mut().zip(&combined) {
-            *a = np_cmul(*a, b);
+        if sys.pal {
+            fcutpal = Some(combined);
+        } else {
+            for (a, &b) in rfvideo.iter_mut().zip(&combined) {
+                *a = np_cmul(*a, b);
+            }
         }
     }
     if sys.rf_zero_phase {
-        // Amplitude-only pre-demod chain (BPF, MTF): their phase differs at
-        // the two chroma sidebands, an asymmetry that moves with the carrier
-        // (luma) and demodulates as differential phase.
         for v in rfvideo.iter_mut().chain(mtf.iter_mut()) {
-            *v = Complex64::new(v.norm(), 0.0);
+            *v = Complex64::new(np_abs(*v), 0.0);
+        }
+        if let Some(fc) = fcutpal.as_mut() {
+            for v in fc.iter_mut() {
+                *v = Complex64::new(np_abs(*v), 0.0);
+            }
         }
     }
 
-    // Hilbert transform: turns the bandpassed RF into an analytic signal so
-    // the instantaneous frequency can be recovered.
+    // Hilbert transform.
     let hilbert = build_hilbert(blocklen);
     for (a, &h) in rfvideo.iter_mut().zip(&hilbert) {
         *a *= h;
     }
+    let rfvideo_half = rfvideo[..rfft_len].to_vec();
+    let mtf_half = mtf[..rfft_len].to_vec();
+    let fcutpal_half = fcutpal.as_ref().map(|v| v[..rfft_len].to_vec());
 
     // Post-demod lowpass.
     let video_lpf = butter_ba(
-        sys.video_lpf_order,
+        video_lpf_order,
         &[video_lpf_freq / freq_hz_half],
         FilterBandType::Lowpass,
     )?;
     let fvideo_lpf = filtfft(&video_lpf.0, &video_lpf.1, blocklen);
-
-    // Optional colour 'wobble' notch.
     let mut fvideo_lpf_eff = fvideo_lpf.clone();
-    let fvideo_notch_fft: Option<Vec<Complex64>> = if ntsc_color_notch {
+    if !sys.pal && ntsc_color_notch {
         let video_notch = butter_ba(
             3,
             &[video_lpf_freq / 1e6 / freq_half, 5.0 / freq_half],
@@ -2243,11 +2883,7 @@ fn compute_filters(
         for (a, &b) in fvideo_lpf_eff.iter_mut().zip(&fft) {
             *a = np_cmul(*a, b);
         }
-        Some(fft)
-    } else {
-        None
-    };
-
+    }
 
     // De-emphasis and its inverse (emphasis).
     let (deemp_b, deemp_a) = emphasis_iir(deemp[0], deemp[1], freq_hz);
@@ -2255,34 +2891,61 @@ fn compute_filters(
     let (emp_b, emp_a) = emphasis_iir(deemp[1], deemp[0], freq_hz);
     let femp = filtfft(&emp_b, &emp_a, blocklen);
 
-    // Main video filter: lowpass * deemp^strength, plus the IEC group-delay
-    // equaliser.
-    // Python: `SF["FVideo"] = SF["Fvideo_lpf"] * (SF["Fdeemp"] ** strength)`;
-    // the power is a whole-array op first, then an FMA array multiply.
+    // Zero-phase inverse-MTF chroma correction base.
+    let binfreq: Vec<f64> = (0..blocklen)
+        .map(|k| {
+            let f = k as f64 * freq_hz / blocklen as f64;
+            if k <= blocklen / 2 {
+                f
+            } else {
+                (k as f64 - blocklen as f64).abs() * freq_hz / blocklen as f64
+            }
+        })
+        .collect();
+    let hold_hz = sys.inverse_mtf_hold_hz.unwrap_or(f64::INFINITY);
+    let mtf_at_crossover = compute_mtf_single(2.0e6, fps);
+    let finverse_mtf_base: Vec<Complex64> = binfreq
+        .iter()
+        .map(|&f| {
+            let mtf = compute_mtf_single(f.min(hold_hz), fps);
+            let norm = (mtf / mtf_at_crossover).clamp(0.05, 1.0);
+            Complex64::new(1.0 / norm, 0.0)
+        })
+        .collect();
+
+    // Zero-phase magnitude video EQ (static anchors).
+    let fvideo_eq: Vec<Complex64> = if sys.pal {
+        vec![Complex64::new(1.0, 0.0); blocklen]
+    } else if blocklen == 32768 && freq_hz == 40_000_000.0 {
+        embedded_ntsc_video_eq(blocklen, freq_hz)
+    } else {
+        build_video_eq(sys.video_eq, freq_hz, blocklen, freq_hz_half)
+    };
+
+    // Main video filter: lowpass * deemp^strength, plus group-delay EQ.
     let strength = Complex64::new(deemp_strength, 0.0);
     let mut fvideo: Vec<Complex64> = fvideo_lpf_eff
         .iter()
         .zip(&fdeemp)
         .map(|(&a, &b)| np_cmul(a, np_cpow(b, strength)))
         .collect();
-    let fvideo_pregd = fvideo.clone();
     let fvideo_gd = build_groupdelay_equalizer(sys, &fvideo_lpf, video_lpf_freq, freq_hz, blocklen);
     for (a, &b) in fvideo.iter_mut().zip(&fvideo_gd) {
         *a = np_cmul(*a, b);
     }
 
-    // 0.5 MHz FIR lowpass (for sync detection), with known delay.
+    // 0.5 MHz FIR lowpass (sync path), delay folded.
     let f05_taps = firwin(65, &[0.5 / freq_half], true);
-    let f05_offset = 32;
+    let f05_offset = 32usize;
     let f0_5_fft = filtfft(&f05_taps, &[1.0], blocklen);
-    let fvideo05: Vec<Complex64> = fvideo_lpf_eff
+    let mut fvideo05: Vec<Complex64> = fvideo_lpf_eff
         .iter()
         .zip(&fdeemp)
         .zip(&f0_5_fft)
         .map(|((&a, &b), &c)| np_cmul(np_cmul(a, b), c))
         .collect();
 
-    // Colour-burst bandpass FIR, with known delay.
+    // Colour-burst bandpass FIR (both systems), delay folded.
     let fburst_taps = firwin(
         81,
         &[
@@ -2291,129 +2954,83 @@ fn compute_filters(
         ],
         false,
     );
-    // PAL: this third channel carries the 3.75 MHz pilot instead (the lines
-    // are locked onto it; the burst is measured on the video channel). A
-    // first-order IIR band-pass as in ld-decode; its constant phase shifts
-    // every line alike.
-    let (fvideo_burst_offset, fburst_fft) = if sys.pal {
+    let fburst_fft = filtfft(&fburst_taps, &[1.0], blocklen);
+    let fvideo_burst_offset = 40usize;
+    let mut fvideo_burst: Vec<Complex64> = fvideo_lpf_eff
+        .iter()
+        .zip(&fdeemp)
+        .zip(&fburst_fft)
+        .zip(&fvideo_eq)
+        .map(|(((&a, &b), &c), &d)| np_cmul(np_cmul(np_cmul(a, b), c), d))
+        .collect();
+    if !sys.pal {
+        let excess: Vec<Complex64> = fdeemp
+            .iter()
+            .map(|&b| np_cpow(b, Complex64::new(deemp_strength - 1.0, 0.0)))
+            .collect();
+        let phase: Vec<Complex64> = excess
+            .iter()
+            .map(|&e| {
+                let n = e.norm();
+                Complex64::new(e.re / n, e.im / n)
+            })
+            .collect();
+        let prod: Vec<Complex64> = fvideo_gd
+            .iter()
+            .zip(&phase)
+            .map(|(&a, &b)| np_cmul(a, b))
+            .collect();
+        for (a, &b) in fvideo_burst.iter_mut().zip(&prod) {
+            *a = np_cmul(*a, b);
+        }
+    }
+
+    let shift_delay = |filt: &mut [Complex64], offset: usize| {
+        for (b, v) in filt.iter_mut().enumerate() {
+            let arg = ((2.0 * PI) * offset as f64) * b as f64 / blocklen as f64;
+            let (sn, cs) = numpy_sincos(arg);
+            *v = np_cmul(*v, Complex64::new(cs, sn));
+        }
+    };
+    shift_delay(&mut fvideo05, f05_offset);
+    shift_delay(&mut fvideo_burst, fvideo_burst_offset);
+
+    let fvideo_pilot: Option<Vec<Complex64>> = if sys.pal {
         let ba = butter_ba(
             1,
             &[(sys.pilot_mhz - 0.1) / freq_half, (sys.pilot_mhz + 0.1) / freq_half],
             FilterBandType::Bandpass,
         )?;
-        (0, filtfft(&ba.0, &ba.1, blocklen))
-    } else {
-        (40, filtfft(&fburst_taps, &[1.0], blocklen))
-    };
-    let fvideo_burst: Vec<Complex64> = fvideo_lpf_eff
-        .iter()
-        .zip(&fdeemp)
-        .zip(&fburst_fft)
-        .map(|((&a, &b), &c)| np_cmul(np_cmul(a, b), c))
-        .collect();
-    if let Some(dir) = std::env::var_os("LD_DUMP_FSTAGE") {
-        let d = dir.to_string_lossy().into_owned();
-        let mut w = |name: &str, v: &[Complex64]| {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::File::create(format!("{}{}", d, name)) {
-                let mut out = Vec::with_capacity(v.len() * 16);
-                for c in v {
-                    out.extend_from_slice(&c.re.to_ne_bytes());
-                    out.extend_from_slice(&c.im.to_ne_bytes());
-                }
-                let _ = f.write_all(&out);
-            }
-        };
-        w("_lpf.bin", &fvideo_lpf_eff);
-        if let Some(n) = &fvideo_notch_fft {
-            w("_notch.bin", n);
-        }
-        w("_deemp.bin", &fdeemp);
-        w("_emp.bin", &femp);
-        w("_video_pregd.bin", &fvideo_pregd);
-        w("_video.bin", &fvideo);
-        w("_gd.bin", &fvideo_gd);
-        w("_f05.bin", &f0_5_fft);
-        w("_fburst.bin", &fburst_fft);
-        // Raw FIR taps (f64) of the two FIR-derived video filters.
-        let wf = |name: &str, v: &[f64]| {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::File::create(format!("{}{}", d, name)) {
-                let mut out = Vec::with_capacity(v.len() * 8);
-                for x in v {
-                    out.extend_from_slice(&x.to_ne_bytes());
-                }
-                let _ = f.write_all(&out);
-            }
-        };
-        wf("_f05_taps.bin", &f05_taps);
-        wf("_fburst_taps.bin", &fburst_taps);
-    }
-    // The three post-demod filters are kept as full-spectrum f64 (the sync-only
-    // path still uses `fvideo05` unshifted), but the demod kernel filters the
-    // 7.4.0 half spectra below: each FIR delay is folded into its own filter as
-    // a unit-circle phase ramp, which is what replaced the time-domain
-    // `np.roll`.
-    let fvideo = vec![fvideo, fvideo05.clone(), fvideo_burst];
-
-    // Python (computevideofilters, 7.4.0):
-    //
-    //     rfft_len = blocklen // 2 + 1
-    //     bins = np.arange(rfft_len)
-    //     def shifted_half_spectrum(filt, offset=0):
-    //         half = filt[:rfft_len]
-    //         if offset:
-    //             half = half * np.exp(2j * np.pi * offset * bins / blocklen)
-    //         return half
-    //
-    // with offsets `0`, `F05_offset` and `FVideoBurst_offset`. The phase comes
-    // from `numpy_sincos` (numpy's complex exp goes through the platform
-    // `sincos` entry point) and the product from `np_cmul` (numpy's FMA kernel),
-    // so this is a parity-bearing derivation of its own, not a rearrangement of
-    // the pinned full-spectrum filters -- pinned by the `fvideo_rfft{0,1,2}`
-    // entries in `construction_is_platform_independent`.
-    let fvideo_rfft = {
-        let phase_arg = |offset: usize| -> Vec<f64> {
-            (0..rfft_len)
-                .map(|b| 2.0 * PI * offset as f64 * b as f64 / blocklen as f64)
-                .collect()
-        };
-        let shift = |half: &[Complex64], offset: usize| -> Vec<Complex64> {
-            if offset == 0 {
-                return half.to_vec();
-            }
-            let arg = phase_arg(offset);
-            half.iter()
-                .zip(&arg)
-                .map(|(&v, &a)| {
-                    let (s, c) = numpy_sincos(a);
-                    np_cmul(v, Complex64::new(c, s))
-                })
-                .collect()
-        };
-        vec![
-            shift(&fvideo[0][..rfft_len], 0),
-            shift(&fvideo[1][..rfft_len], f05_offset),
-            shift(&fvideo[2][..rfft_len], fvideo_burst_offset),
-        ]
-    };
-
-    let pal_burst_rfft = if sys.pal {
-        let fb = filtfft(&fburst_taps, &[1.0], blocklen);
+        let fpilot_fft = filtfft(&ba.0, &ba.1, blocklen);
         Some(
-            (0..rfft_len)
-                .map(|k| {
-                    let v = np_cmul(np_cmul(fvideo_lpf_eff[k], fdeemp[k]), fb[k]);
-                    let (s, c) = numpy_sincos(2.0 * PI * 40.0 * k as f64 / blocklen as f64);
-                    np_cmul(v, Complex64::new(c, s))
-                })
+            fvideo_lpf_eff
+                .iter()
+                .zip(&fdeemp)
+                .zip(&fpilot_fft)
+                .map(|((&a, &b), &c)| np_cmul(np_cmul(a, b), c))
                 .collect(),
         )
     } else {
         None
     };
 
-    // Analog audio channel filters and the EFM equalisation filter.
+    // 8.0 half-rate video stack (complex64).
+    let mut stack: Vec<Vec<Complex64>> = vec![
+        fvideo[..rfft_len].to_vec(),
+        fvideo05[..rfft_len].to_vec(),
+        fvideo_burst[..rfft_len].to_vec(),
+    ];
+    if let Some(fp) = &fvideo_pilot {
+        stack.push(fp[..rfft_len].to_vec());
+    }
+    let centre = sys.ire0;
+    let fvideo_rfft_dc: Vec<f32> = stack
+        .iter()
+        .map(|row| (row[0].re * centre) as f32)
+        .collect();
+    let fvideo_rfft32 = make_video_rfft32(&stack, blocklen);
+
+    // Analog audio channel filters and EFM equalisation filter.
     let (audio, audio_fdiv) = compute_audio_filters(
         sys,
         freq_hz,
@@ -2421,24 +3038,45 @@ fn compute_filters(
         blocklen,
         audio_lfreq,
         audio_rfreq,
+        audio_filterwidth,
     );
-    let fefm = compute_fefm(freq_hz, blocklen);
+    let fefm = compute_fefm(freq_hz, blocklen, sys.pal);
+    let mut fefm_half: Vec<Complex64> = fefm[..rfft_len].iter().map(|&c| c * 0.5).collect();
+    fefm_half[0] = Complex64::new(fefm[0].re, 0.0);
+    fefm_half[rfft_len - 1] = Complex64::new(fefm[blocklen / 2].re, 0.0);
 
+    let fvideo_full = vec![fvideo, fvideo05, fvideo_burst];
     Ok((
         Filters {
             frfhpf: frfhpf_fft,
-            frfhpf_rfft,
+            frfhpf_rfft: frfhpf_half.clone(),
+            frfhpf_half,
             mtf,
-            rfvideo,
-            fvideo,
-            fvideo_rfft,
-            fvideo05,
+            mtf_half,
+            rfvideo_half,
+            fcutpal_half,
+            fvideo: fvideo_full,
+            fvideo_rfft: Vec::new(),
+            fvideo05: Vec::new(),
             f05_offset,
             fvideo_burst_offset,
-            pal_burst_rfft,
+            fvideo_pilot,
+            pal_burst_rfft: None,
+            finverse_mtf_base,
+            fvideo_eq,
+            fvideo_rfft32,
+            fvideo_rfft_dc,
+            fvideo_rfft_centre: centre,
             audio,
             audio_fdiv,
             fefm,
+            fefm_half,
+            audio_carrier_freqs: [audio_lfreq, audio_rfreq],
+            fdeemp,
+            femp: femp.clone(),
+            fvideo_lpf: fvideo_lpf_eff,
+            fvideo_gd,
+            rfvideo: Vec::new(),
         },
         fvideo_lpf,
         femp,
@@ -2619,7 +3257,7 @@ fn build_groupdelay_equalizer(
     for (i, &p) in dphi.iter().enumerate() {
         // core.py: `eq[:half+1] = np.exp(1j * dphi)`.
         let (s, c) = numpy_sincos(p);
-        eq[i] = Complex64::new(c, s);
+        eq[i] = Complex64::new(c, if p == 0.0 { 0.0 } else { s });
     }
     for i in 0..half - 1 {
         // eq[half+1:] = conj(eq[1:half][::-1])
@@ -2681,8 +3319,8 @@ fn compute_delays(
     // Apply the video lowpass and (inverse) emphasis to the frequency-domain
     // fake signal: tmp * Fvideo_lpf * Femp.
     let tmp = fft_fake(&fakeoutput, blocklen);
-    let tmp2: Vec<Complex64> = tmp.iter().zip(fvideo_lpf).map(|(&t, &f)| t * f).collect();
-    let tmp3: Vec<Complex64> = tmp2.iter().zip(femp).map(|(&t, &f)| t * f).collect();
+    let tmp2: Vec<Complex64> = tmp.iter().zip(fvideo_lpf).map(|(&t, &f)| np_cmul(t, f)).collect();
+    let tmp3: Vec<Complex64> = tmp2.iter().zip(femp).map(|(&t, &f)| np_cmul(t, f)).collect();
     let fakeoutput_emp = ifft_real(&tmp3, blocklen);
 
     // Generate the RF signal whose instantaneous frequency follows the fake
@@ -2708,9 +3346,22 @@ fn compute_delays(
     let video_white = calczc(vdemod, 3000, iretohz(50.0), 0, 512, false)
         .map(|zc| zc - 3000.0)
         .unwrap_or(0.0);
-    let video_rot = calczc(vdemod, 6000, iretohz(-10.0), 0, 512, false)
-        .map(|zc| (zc - 6000.0).round() as i64)
-        .unwrap_or(0);
+    // rot onset: first sample above 20% of the peak deviation, either direction.
+    let rot_base: f32 = {
+        let mut seg: Vec<f32> = vdemod[5900..5990].to_vec();
+        seg.sort_by(|a, b| a.total_cmp(b));
+        let a = seg[(seg.len() - 1) / 2];
+        let b = seg[seg.len() / 2];
+        (a + b) / 2.0f32
+    };
+    let rot_slice = &vdemod[6000..6512.min(vdemod.len())];
+    let rot_dev: Vec<f32> = rot_slice.iter().map(|&v| (v - rot_base).abs()).collect();
+    let rot_max = rot_dev.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let rot_thr = 0.2f32 * rot_max;
+    let video_rot = rot_dev
+        .iter()
+        .position(|&d| d > rot_thr)
+        .unwrap_or(0) as i64;
 
     let _ = (vdemod_raw, freq_half);
     let _ = (freq, freq_hz, blocklen);
@@ -2828,28 +3479,53 @@ mod tests {
             hash_f(&mut h, v);
             h
         }
+        fn of_f32(v: &[f32]) -> u64 {
+            let mut h = 0xcbf29ce484222325u64;
+            for x in v {
+                fnv(&mut h, &x.to_bits().to_le_bytes());
+            }
+            h
+        }
+        fn of_c32(v: &[rustfft::num_complex::Complex32]) -> u64 {
+            let mut h = 0xcbf29ce484222325u64;
+            for z in v {
+                fnv(&mut h, &z.re.to_bits().to_le_bytes());
+                fnv(&mut h, &z.im.to_bits().to_le_bytes());
+            }
+            h
+        }
 
         let spec = DecoderSpec::new(request).unwrap();
         let mut out: Vec<(&'static str, u64)> = vec![
             ("fefm", of_c(&spec.filters.fefm)),
+            ("fefm_half", of_c(&spec.filters.fefm_half)),
             ("frfhpf", of_c(&spec.filters.frfhpf)),
+            ("frfhpf_half", of_c(&spec.filters.frfhpf_half)),
             ("mtf", of_c(&spec.filters.mtf)),
+            ("mtf_half", of_c(&spec.filters.mtf_half)),
             ("rfvideo", of_c(&spec.filters.rfvideo)),
+            ("rfvideo_half", of_c(&spec.filters.rfvideo_half)),
             ("fvideo05", of_c(&spec.filters.fvideo05)),
+            ("fvideo_lpf", of_c(&spec.filters.fvideo_lpf)),
+            ("fvideo_gd", of_c(&spec.filters.fvideo_gd)),
+            ("finverse_mtf_base", of_c(&spec.filters.finverse_mtf_base)),
+            ("fdeemp", of_c(&spec.filters.fdeemp)),
+            ("femp", of_c(&spec.filters.femp)),
+            ("fvideo_eq", of_c(&spec.filters.fvideo_eq)),
         ];
         for (i, f) in spec.filters.fvideo.iter().enumerate() {
             out.push((["fvideo0", "fvideo1", "fvideo2"][i], of_c(f)));
         }
-        // 7.4.0's half-spectrum twins. `frfhpf_rfft` is a slice of the pinned
-        // `frfhpf`, but `fvideo_rfft` is *new arithmetic* -- the reference's
-        // `shifted_half_spectrum` phase ramp (`* np.exp(2j*pi*offset*bins/n)`,
-        // i.e. `numpy_sincos` + `np_cmul`) that replaces the time-domain
-        // `np.roll` -- so it gets its own pins for the same reason every other
-        // constructed array has one: they must agree on Windows and Linux.
-        out.push(("frfhpf_rfft", of_c(&spec.filters.frfhpf_rfft)));
-        for (i, f) in spec.filters.fvideo_rfft.iter().enumerate() {
-            out.push((["fvideo_rfft0", "fvideo_rfft1", "fvideo_rfft2"][i], of_c(f)));
+        for (i, f) in spec.filters.fvideo_rfft32.iter().enumerate() {
+            let names = [
+                "fvideo_rfft32_0",
+                "fvideo_rfft32_1",
+                "fvideo_rfft32_2",
+                "fvideo_rfft32_3",
+            ];
+            out.push((names[i], of_c32(f)));
         }
+        out.push(("fvideo_rfft_dc", of_f32(&spec.filters.fvideo_rfft_dc)));
         for (i, a) in spec.filters.audio.iter().enumerate() {
             out.push((["audio0_filt1", "audio1_filt1"][i], of_c(&a.filt1)));
             out.push((["audio0_stage2", "audio1_stage2"][i], of_c(&a.audio2_filter)));
@@ -2903,7 +3579,7 @@ mod tests {
         notch.ntsc_color_notch = true;
         let mut deemp = DecodeRequest::default();
         deemp.deemp_coeff = (1.0, 2.0);
-        deemp.deemp_str = 0.5;
+        deemp.deemp_str = Some(0.5);
         let mut mtf = DecodeRequest::default();
         mtf.mtf_level = 1.5;
         let mut ovr = DecodeRequest::default();
@@ -2966,126 +3642,169 @@ mod tests {
 
     const PINNED_DEFAULT: &[(&str, u64)] = &[
         ("fefm", 0x605191da3f0f82b7),
+        ("fefm_half", 0x232b078dcb3cff3b),
         ("frfhpf", 0x31fdf68497983a37),
+        ("frfhpf_half", 0x2ad6ac70370a48e4),
         ("mtf", 0x311f43941a5edeac),
-        ("rfvideo", 0xc388578009bd5664),
-        ("fvideo05", 0x05e27caa321c28ee),
-        ("fvideo0", 0x6adb021b068800bd),
-        ("fvideo1", 0x05e27caa321c28ee),
-        ("fvideo2", 0x1662d95d6b27b6e5),
-        ("frfhpf_rfft", 0x2ad6ac70370a48e4),
-        ("fvideo_rfft0", 0x84993cd4b1f493c8),
-        ("fvideo_rfft1", 0x5e1bee4781884b9f),
-        ("fvideo_rfft2", 0x585bafbef3e5f958),
-        ("audio0_filt1", 0x3725337de9170a70),
+        ("mtf_half", 0x130f3b2b54fe74c8),
+        ("rfvideo", 0xcbf29ce484222325),
+        ("rfvideo_half", 0x8eca93d0fe912464),
+        ("fvideo05", 0xcbf29ce484222325),
+        ("fvideo_lpf", 0xbb0a4995c8fcb514),
+        ("fvideo_gd", 0x534ce1ab289b8685),
+        ("finverse_mtf_base", 0xfcf51df5b4f938a9),
+        ("fdeemp", 0xb7484074617a356c),
+        ("femp", 0xe1e6003113d62080),
+        ("fvideo_eq", 0x53a53043cdc1b9c9),
+        ("fvideo0", 0xbe524764ff24322a),
+        ("fvideo1", 0x9ea408e2c725f267),
+        ("fvideo2", 0xad2c18ebddae2c8c),
+        ("fvideo_rfft32_0", 0xb8d22a3430c27240),
+        ("fvideo_rfft32_1", 0xb338dfeca9872adb),
+        ("fvideo_rfft32_2", 0xb1002b5d2112c6c3),
+        ("fvideo_rfft_dc", 0x1518a52ef96479a0),
+        ("audio0_filt1", 0x844701193f9d20f0),
         ("audio0_stage2", 0x6fbd947994a20b05),
         ("audio0_freqs", 0x8bf9032c7159eea6),
-        ("audio1_filt1", 0xb9c85cb9287c2026),
+        ("audio1_filt1", 0xfc1516173166fe26),
         ("audio1_stage2", 0x6fbd947994a20b05),
         ("audio1_freqs", 0x58b59c67d4819029),
-        ("delays", 0x6730d61543d388df),
-        ("sinc_lut", 0xcc5ea0188b5afed3),
-        ];
+        ("delays", 0x96ee1768aaa1c017),
+        ("sinc_lut", 0x2df85f0133936395),
+    ];
 
-    /// `lowband: true` substitutes `FilterParams_NTSC_lowband` (three changed
-    /// entries), so the band-pass and video LPFs differ from the default set.
-    /// Before the preset was actually applied this table was identical to
-    /// `PINNED_DEFAULT` -- i.e. the flag was a silent no-op, which this table
-    /// now catches.
     const PINNED_LOWBAND: &[(&str, u64)] = &[
         ("fefm", 0x605191da3f0f82b7),
+        ("fefm_half", 0x232b078dcb3cff3b),
         ("frfhpf", 0x31fdf68497983a37),
+        ("frfhpf_half", 0x2ad6ac70370a48e4),
         ("mtf", 0x311f43941a5edeac),
-        ("rfvideo", 0xde59a50aad6f581f),
-        ("fvideo05", 0xb1dfebd7b8a1b215),
-        ("fvideo0", 0xc87a585556a2c1e1),
-        ("fvideo1", 0xb1dfebd7b8a1b215),
-        ("fvideo2", 0x7980f53fb7be11fb),
-        ("frfhpf_rfft", 0x2ad6ac70370a48e4),
-        ("fvideo_rfft0", 0xfefdfecfbd513ba3),
-        ("fvideo_rfft1", 0xb38a298ad8867b96),
-        ("fvideo_rfft2", 0xf6b8d4d37f6f0118),
-        ("audio0_filt1", 0x3725337de9170a70),
+        ("mtf_half", 0x130f3b2b54fe74c8),
+        ("rfvideo", 0xcbf29ce484222325),
+        ("rfvideo_half", 0xa31d0b5747505d6e),
+        ("fvideo05", 0xcbf29ce484222325),
+        ("fvideo_lpf", 0x0249864aca068ce3),
+        ("fvideo_gd", 0x434a8103aafb89b5),
+        ("finverse_mtf_base", 0xfcf51df5b4f938a9),
+        ("fdeemp", 0xb7484074617a356c),
+        ("femp", 0xe1e6003113d62080),
+        ("fvideo_eq", 0x53a53043cdc1b9c9),
+        ("fvideo0", 0x4ce687313eefe829),
+        ("fvideo1", 0xa81fbeaddc35284f),
+        ("fvideo2", 0x524ede96ec6b7422),
+        ("fvideo_rfft32_0", 0xcc47caa424f183b6),
+        ("fvideo_rfft32_1", 0x661bf9b4d88161c0),
+        ("fvideo_rfft32_2", 0xa1c3718119b51570),
+        ("fvideo_rfft_dc", 0x1518a52ef96479a0),
+        ("audio0_filt1", 0x844701193f9d20f0),
         ("audio0_stage2", 0x6fbd947994a20b05),
         ("audio0_freqs", 0x8bf9032c7159eea6),
-        ("audio1_filt1", 0xb9c85cb9287c2026),
+        ("audio1_filt1", 0xfc1516173166fe26),
         ("audio1_stage2", 0x6fbd947994a20b05),
         ("audio1_freqs", 0x58b59c67d4819029),
-        ("delays", 0xb09282b21ad2aec9),
-        ("sinc_lut", 0xcc5ea0188b5afed3),
+        ("delays", 0x86f2508cedde2744),
+        ("sinc_lut", 0x2df85f0133936395),
     ];
 
     const PINNED_NOTCH: &[(&str, u64)] = &[
         ("fefm", 0x605191da3f0f82b7),
+        ("fefm_half", 0x232b078dcb3cff3b),
         ("frfhpf", 0x31fdf68497983a37),
+        ("frfhpf_half", 0x2ad6ac70370a48e4),
         ("mtf", 0x311f43941a5edeac),
-        ("rfvideo", 0xc388578009bd5664),
-        ("fvideo05", 0x5db41ddfac73cc5e),
-        ("fvideo0", 0x2dc5d1ae16b95563),
-        ("fvideo1", 0x5db41ddfac73cc5e),
-        ("fvideo2", 0xb997ee22d7e7e8f8),
-        ("frfhpf_rfft", 0x2ad6ac70370a48e4),
-        ("fvideo_rfft0", 0x476db6bf5b162d97),
-        ("fvideo_rfft1", 0xb93dc34161f9ee4b),
-        ("fvideo_rfft2", 0x1217d502d56742d4),
-        ("audio0_filt1", 0x3725337de9170a70),
+        ("mtf_half", 0x130f3b2b54fe74c8),
+        ("rfvideo", 0xcbf29ce484222325),
+        ("rfvideo_half", 0x8eca93d0fe912464),
+        ("fvideo05", 0xcbf29ce484222325),
+        ("fvideo_lpf", 0x158795ca0b0d0b55),
+        ("fvideo_gd", 0x534ce1ab289b8685),
+        ("finverse_mtf_base", 0xfcf51df5b4f938a9),
+        ("fdeemp", 0xb7484074617a356c),
+        ("femp", 0xe1e6003113d62080),
+        ("fvideo_eq", 0x53a53043cdc1b9c9),
+        ("fvideo0", 0x0627f51c47df24cf),
+        ("fvideo1", 0x8ecaa38fa44da3d2),
+        ("fvideo2", 0x5f13895640b5785e),
+        ("fvideo_rfft32_0", 0x32543d044b99e924),
+        ("fvideo_rfft32_1", 0xd32faa192c826937),
+        ("fvideo_rfft32_2", 0x394980efceb3221f),
+        ("fvideo_rfft_dc", 0x1518a52ef96479a0),
+        ("audio0_filt1", 0x844701193f9d20f0),
         ("audio0_stage2", 0x6fbd947994a20b05),
         ("audio0_freqs", 0x8bf9032c7159eea6),
-        ("audio1_filt1", 0xb9c85cb9287c2026),
+        ("audio1_filt1", 0xfc1516173166fe26),
         ("audio1_stage2", 0x6fbd947994a20b05),
         ("audio1_freqs", 0x58b59c67d4819029),
-        ("delays", 0x04fe66b63a66b8fe),
-        ("sinc_lut", 0xcc5ea0188b5afed3),
+        ("delays", 0x627e933d445c2782),
+        ("sinc_lut", 0x2df85f0133936395),
     ];
 
     const PINNED_DEEMP: &[(&str, u64)] = &[
         ("fefm", 0x605191da3f0f82b7),
+        ("fefm_half", 0x232b078dcb3cff3b),
         ("frfhpf", 0x31fdf68497983a37),
+        ("frfhpf_half", 0x2ad6ac70370a48e4),
         ("mtf", 0x311f43941a5edeac),
-        ("rfvideo", 0xc388578009bd5664),
-        ("fvideo05", 0x2316a3fdd5bab151),
+        ("mtf_half", 0x130f3b2b54fe74c8),
+        ("rfvideo", 0xcbf29ce484222325),
+        ("rfvideo_half", 0x8eca93d0fe912464),
+        ("fvideo05", 0xcbf29ce484222325),
+        ("fvideo_lpf", 0xbb0a4995c8fcb514),
+        ("fvideo_gd", 0x534ce1ab289b8685),
+        ("finverse_mtf_base", 0xfcf51df5b4f938a9),
+        ("fdeemp", 0xcd566abc088018d4),
+        ("femp", 0xe461154f9b5983cc),
+        ("fvideo_eq", 0x53a53043cdc1b9c9),
         ("fvideo0", 0xae6f1921411feed7),
-        ("fvideo1", 0x2316a3fdd5bab151),
-        ("fvideo2", 0xca7fc5e372541be4),
-        ("frfhpf_rfft", 0x2ad6ac70370a48e4),
-        ("fvideo_rfft0", 0xd9233709c6da4764),
-        ("fvideo_rfft1", 0x0a68760819c8f166),
-        ("fvideo_rfft2", 0x96b0ff65ae6edf4b),
-        ("audio0_filt1", 0x3725337de9170a70),
+        ("fvideo1", 0x925662cec2e3973f),
+        ("fvideo2", 0x1cf1a7b81a6a234d),
+        ("fvideo_rfft32_0", 0x73f9c3db645c5416),
+        ("fvideo_rfft32_1", 0x5355dc42862f4025),
+        ("fvideo_rfft32_2", 0x14007748f262b1d8),
+        ("fvideo_rfft_dc", 0x1518a52ef96479a0),
+        ("audio0_filt1", 0x844701193f9d20f0),
         ("audio0_stage2", 0x6fbd947994a20b05),
         ("audio0_freqs", 0x8bf9032c7159eea6),
-        ("audio1_filt1", 0xb9c85cb9287c2026),
+        ("audio1_filt1", 0xfc1516173166fe26),
         ("audio1_stage2", 0x6fbd947994a20b05),
         ("audio1_freqs", 0x58b59c67d4819029),
-        ("delays", 0xcdcc0662426c5142),
-        ("sinc_lut", 0xcc5ea0188b5afed3),
+        ("delays", 0xc557e55392d5856d),
+        ("sinc_lut", 0x2df85f0133936395),
     ];
 
-    /// `mtf_level` shifts the runtime MTF power spectrum, not the constructed
-    /// filters -- hence the table identical to the default one.
     const PINNED_MTF: &[(&str, u64)] = PINNED_DEFAULT;
 
     const PINNED_OVERRIDE: &[(&str, u64)] = &[
         ("fefm", 0x605191da3f0f82b7),
+        ("fefm_half", 0x232b078dcb3cff3b),
         ("frfhpf", 0x31fdf68497983a37),
+        ("frfhpf_half", 0x2ad6ac70370a48e4),
         ("mtf", 0x311f43941a5edeac),
-        ("rfvideo", 0xb37b78d84a813e34),
-        ("fvideo05", 0x572d10d260042608),
-        ("fvideo0", 0x7bcf330e9a2e0ff6),
-        ("fvideo1", 0x572d10d260042608),
-        ("fvideo2", 0x98c45f7c0dbee23f),
-        ("frfhpf_rfft", 0x2ad6ac70370a48e4),
-        ("fvideo_rfft0", 0xf1209137d5eca9f8),
-        ("fvideo_rfft1", 0x69cfaefb8c571f68),
-        ("fvideo_rfft2", 0xcb9f49421cd78196),
-        ("audio0_filt1", 0x3725337de9170a70),
+        ("mtf_half", 0x130f3b2b54fe74c8),
+        ("rfvideo", 0xcbf29ce484222325),
+        ("rfvideo_half", 0x3db9a74ff832f634),
+        ("fvideo05", 0xcbf29ce484222325),
+        ("fvideo_lpf", 0x8ef9eeb10b6e2fd8),
+        ("fvideo_gd", 0xc946dfd8e86bb9e5),
+        ("finverse_mtf_base", 0xfcf51df5b4f938a9),
+        ("fdeemp", 0xb7484074617a356c),
+        ("femp", 0xe1e6003113d62080),
+        ("fvideo_eq", 0x53a53043cdc1b9c9),
+        ("fvideo0", 0x08388b8d6fbf410a),
+        ("fvideo1", 0x3c9bba87eba0e04e),
+        ("fvideo2", 0x0e5c98c745445212),
+        ("fvideo_rfft32_0", 0x0824a5c3554c433e),
+        ("fvideo_rfft32_1", 0x0b8c34f1905813c1),
+        ("fvideo_rfft32_2", 0x8028c12bcc9ac92a),
+        ("fvideo_rfft_dc", 0x1518a52ef96479a0),
+        ("audio0_filt1", 0x844701193f9d20f0),
         ("audio0_stage2", 0x6fbd947994a20b05),
         ("audio0_freqs", 0x8bf9032c7159eea6),
-        ("audio1_filt1", 0xb9c85cb9287c2026),
+        ("audio1_filt1", 0xfc1516173166fe26),
         ("audio1_stage2", 0x6fbd947994a20b05),
         ("audio1_freqs", 0x58b59c67d4819029),
-        ("delays", 0x20cb13856ba1a8a9),
-        ("sinc_lut", 0xcc5ea0188b5afed3),
+        ("delays", 0x382574239553f10e),
+        ("sinc_lut", 0x2df85f0133936395),
     ];
 
     /// Prints the same fingerprints, and dumps the raw arrays when
@@ -3102,7 +3821,7 @@ mod tests {
         notch.ntsc_color_notch = true;
         let mut deemp = DecodeRequest::default();
         deemp.deemp_coeff = (1.0, 2.0);
-        deemp.deemp_str = 0.5;
+        deemp.deemp_str = Some(0.5);
         let mut mtf = DecodeRequest::default();
         mtf.mtf_level = 1.5;
         let mut ovr = DecodeRequest::default();
@@ -3375,8 +4094,15 @@ mod tests {
     fn audio_filters_match_python() {
         let audio_lfreq = (1e6 * SYS_FSC_MHZ / 227.5) * 146.25;
         let audio_rfreq = (1e6 * SYS_FSC_MHZ / 227.5) * 178.75;
-        let ([left, right], fdiv) =
-            compute_audio_filters(&NTSC, 40e6, 20e6, 32768, audio_lfreq, audio_rfreq);
+        let ([left, right], fdiv) = compute_audio_filters(
+            &NTSC,
+            40e6,
+            20e6,
+            32768,
+            audio_lfreq,
+            audio_rfreq,
+            NTSC.audio_filterwidth,
+        );
         assert_eq!(fdiv, 32);
         assert!((left.a1_freq - 1250000.0).abs() < 1e-6);
         assert!((right.low_freq - 2500000.0).abs() < 1e-6);
@@ -3416,7 +4142,7 @@ mod tests {
 
     #[test]
     fn fefm_matches_python() {
-        let fefm = compute_fefm(40e6, 32768);
+        let fefm = compute_fefm(40e6, 32768, false);
         let re = read_f32("tests/data/fefm_re.bin");
         let im = read_f32("tests/data/fefm_im.bin");
         assert_eq!(fefm.len(), 32768);
@@ -3541,7 +4267,7 @@ mod tests {
     /// `RFDecode.computeefmfilter` verbatim.
     #[test]
     fn fefm_bit_exact_matches_scipy_118() {
-        let fefm = compute_fefm(40e6, 32768);
+        let fefm = compute_fefm(40e6, 32768, false);
         let re = read_f64("tests/data/fefm_scipy_re.f64");
         let im = read_f64("tests/data/fefm_scipy_im.f64");
         assert_eq!(fefm.len(), 32768);

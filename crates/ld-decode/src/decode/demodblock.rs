@@ -18,14 +18,12 @@
 //! All FFTs are the vendored ducc0 library via `crate::ffi_ducc`, which
 //! reproduces `scipy.fft` (scipy >= 1.18) bit-for-bit; the demod runs in f64
 //! and only downcasts where the Python does (`.astype(np.float32)`).
+#![allow(dead_code)]
 
-use rustfft::num_complex::Complex64;
+use rustfft::num_complex::{Complex32, Complex64};
 
 use crate::ffi_ducc;
-use crate::spec::{
-    np_cmul, np_cmul3_slices, np_cmul_assign, np_cmul_extend, np_cmul_slices, np_cpow,
-    CalibLevels, Filters,
-};
+use crate::spec::{np_cmul, np_cmul_extend, np_cpow, CalibLevels, Filters};
 
 /// A borrow of everything a demodulation block needs from the spec, so the
 /// demod functions stay decoupled from the full `DecoderSpec`.
@@ -93,6 +91,8 @@ pub(crate) struct VideoChannels {
     pub demod_05: Vec<f32>,
     /// Colour-burst bandpass path.
     pub demod_burst: Vec<f32>,
+    /// PAL 3.75 MHz pilot path (empty on NTSC).
+    pub demod_pilot: Vec<f32>,
     /// Stage-1 demodulated analog audio, [left, right] (decimated by fdiv).
     pub audio: [Vec<f32>; 2],
     /// EFM equalised signal, clipped to i16.
@@ -179,7 +179,7 @@ pub(crate) fn unwrap_hilbert_into(hilbert: &[Complex64], freq_hz: f64, out: &mut
     // `d < 0 ? (d + TAU) * scale : d * scale` is the original
     // `if d < 0 { d += TAU }; d * scale`. Verified bit-for-bit against numba
     // 0.62 complex multiply on real data.
-    let mut i = unwrap_hilbert_simd(hilbert, out, 1, scale);
+    let i = unwrap_hilbert_simd(hilbert, out, 1, scale);
     for i in i..len {
         let z = hilbert[i];
         let w = hilbert[i - 1];
@@ -258,36 +258,6 @@ fn cut_block(data: &[f32], spec: &DemodSpecRef) -> Vec<f32> {
     } else {
         data[start..end].to_vec()
     }
-}
-
-/// The head on its own, for the batched late-group path (`--gpu`): returns the
-/// head and the stage-dump sequence number, and hands the scratch back to the
-/// thread-local so the next call on this thread reuses it.
-pub(crate) fn demod_head_only(
-    data: &[f32],
-    mtf_level: f64,
-    spec: &DemodSpecRef,
-    cut: bool,
-    mtf_pow: Option<&[Complex64]>,
-    rotdelay: i64,
-    block_no: u64,
-) -> (DemodHead, Option<usize>) {
-    let (head, dump, sc) = demod_head(data, mtf_level, spec, cut, mtf_pow, rotdelay, block_no);
-    SCRATCH.with(|c| *c.borrow_mut() = Some(sc));
-    (head, dump)
-}
-
-/// The late group on the CPU for a head produced elsewhere.
-pub(crate) fn demod_late_cpu(
-    head: &DemodHead,
-    spec: &DemodSpecRef,
-    cut: bool,
-    dump: Option<usize>,
-) -> [Vec<f32>; 3] {
-    let mut sc = SCRATCH.with(|c| c.borrow_mut().take().unwrap_or_default());
-    let videos = late_group_cpu(head, spec, cut, &mut sc, dump);
-    SCRATCH.with(|c| *c.borrow_mut() = Some(sc));
-    videos
 }
 
 /// The output range one channel keeps: `[blockcut : -blockcut_end]` when the
@@ -612,522 +582,252 @@ impl Drop for DemodProf {
     }
 }
 
-/// Row map for the per-block spectra. The product loop and the gather loop must
-/// use the same map: with them out of step a channel is read from another
-/// channel's row, which is silent corruption rather than a rounding error.
-const ROW_HILBERT: usize = 0;
-const ROW_EFM: usize = 1;
-const ROW_RFHPF: usize = 2;
-/// Video rows. All three head rows are dead by the late group (hilbert and EFM
-/// were inverted and consumed in the head, `cut_rfhpf` took its copy), so the
-/// video products take 0, 1 and 2 *consecutively*: the batched real inverse
-/// reads two adjacent rows as one strided view, which a scattered map like
-/// `[0, 2, 3]` could not express without a gather. The product loop and the
-/// gather loop still share this one map.
-const VIDEO_ROWS: [usize; 3] = [ROW_HILBERT, ROW_EFM, ROW_RFHPF];
-
-/// Everything the *head* of a block produces, before the late group.
-///
-/// The split exists so the late group -- one forward real transform and three
-/// real inverses, all at `blocklen` -- can be issued for a whole field at once
-/// on a device (`decode::gpu_fft`) instead of one block at a time. The CPU path
-/// calls the two halves back to back, so this is a structural split, not an
-/// arithmetic one.
-pub(crate) struct DemodHead {
-    pub rfhpf: Vec<f32>,
-    pub efm: Vec<i16>,
-    pub audio: [Vec<f32>; 2],
-    pub demod_raw: Vec<f32>,
-    /// The clamped demod series the late group transforms (`demod_buf`).
-    pub demod_clamped: Vec<f64>,
+/// PAL audio-carrier presence test (port of `pal_audio_carriers_present`).
+fn pal_audio_carriers_present(indata_fft: &[Complex64], spec: &DemodSpecRef) -> bool {
+    let fpb = spec.freq_hz / spec.blocklen as f64;
+    let bandpower = |f0: f64, width: f64| -> f64 {
+        let lo = ((f0 - width) / fpb) as i64;
+        let hi = ((f0 + width) / fpb) as i64 + 1;
+        let lo = lo.max(0) as usize;
+        let hi = (hi.max(0) as usize).min(indata_fft.len());
+        if lo >= hi {
+            return f64::NAN;
+        }
+        let vals: Vec<f64> = indata_fft[lo..hi]
+            .iter()
+            .map(|c| {
+                let mag = crate::spec::np_abs(*c);
+                mag * mag
+            })
+            .collect();
+        crate::decode::pairwise_sum_f64(&vals) / vals.len() as f64
+    };
+    let threshold = 5.0f64;
+    for fcarrier in spec.filters.audio_carrier_freqs {
+        let carrier = bandpower(fcarrier, 40e3);
+        let flank = (bandpower(fcarrier - 175e3, 75e3) + bandpower(fcarrier + 175e3, 75e3)) / 2.0;
+        if carrier < threshold * flank {
+            return false;
+        }
+    }
+    true
 }
 
+fn cut_f32_slice(data: &[f32], spec: &DemodSpecRef, cut: bool) -> Vec<f32> {
+    let (start, end) = kept_range(data.len(), spec, cut);
+    if start >= end {
+        Vec::new()
+    } else {
+        data[start..end].to_vec()
+    }
+}
+
+/// Demodulate one block (port of ld-decode 8.0 `RFDecode.demodblock`, half-rate
+/// chain). `data` must hold at least `blocklen` samples. `mtf_response` is the
+/// precomputed half-spectrum MTF response for this decoder MTF level (`None`
+/// skips the MTF multiply, i.e. level 0).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn demod_block_cpu(
     data: &[f32],
     mtf_level: f64,
     spec: &DemodSpecRef,
     cut: bool,
-    mtf_pow: Option<&[Complex64]>,
+    mtf_response: Option<&[Complex64]>,
     rotdelay: i64,
     block_no: u64,
 ) -> BlockDecode {
-    let (mut head, dump, mut sc) = demod_head(data, mtf_level, spec, cut, mtf_pow, rotdelay, block_no);
-    let videos = late_group_cpu(&head, spec, cut, &mut sc, dump);
-    // Put the block-length series back in the scratch rather than dropping it:
-    // the next block on this thread then reuses the allocation, which is what
-    // kept the pre-split kernel allocation-free per block.
-    sc.demod_buf = std::mem::take(&mut head.demod_clamped);
-    SCRATCH.with(|c| *c.borrow_mut() = Some(sc));
-    demod_assemble(head, videos)
-}
-
-/// The head half: everything up to and including the clamped demod series.
-///
-/// Returns the stage-dump sequence number (when `LD_DUMP_PIPE` selected this
-/// block) so the tail can keep writing the same `s{n}_*` files, and the scratch
-/// the caller must hand back.
-fn demod_head(
-    data: &[f32],
-    mtf_level: f64,
-    spec: &DemodSpecRef,
-    cut: bool,
-    mtf_pow: Option<&[Complex64]>,
-    rotdelay: i64,
-    block_no: u64,
-) -> (DemodHead, Option<usize>, Box<Scratch>) {
-    let blocklen = spec.blocklen;
     let _prof = DemodProf::start();
-    let mut st = StageT::new(0);
+    let _ = (mtf_level, block_no);
+    let blocklen = spec.blocklen;
+    let nrf = blocklen / 2 + 1;
+    let demod_len = blocklen / 2;
+    let freq_hz_demod = spec.freq_hz / 2.0;
+    let filters = &spec.filters;
 
-    // Stage-dump harness: every call dumps this block's intermediates and the
-    // filters into $LD_DUMP_PIPE as s{n}_{stage}.bin (n = call sequence), so
-    // blocks can be matched between a Python and a Rust run by content.
-    // The switch is cached: this probe runs on every block of every field.
-    static DUMP_PIPE: crate::envflag::CachedFlag = crate::envflag::CachedFlag::new();
-    let pipe_dir = if DUMP_PIPE.get("LD_DUMP_PIPE") {
-        std::env::var_os("LD_DUMP_PIPE").map(|p| p.to_string_lossy().into_owned())
-    } else {
-        None
-    };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static PIPE_SEQ: AtomicUsize = AtomicUsize::new(0);
-    // `LD_DUMP_PIPE_BLOCK` restricts the dump to a comma-separated list of block
-    // numbers, so only the blocks under investigation are written instead of the
-    // whole capture's worth of stage files.
-    let dump: Option<usize> = match pipe_dir.as_ref() {
-        Some(_) => {
-            let want = std::env::var("LD_DUMP_PIPE_BLOCK").ok();
-            let wanted = |b: u64| match want.as_deref() {
-                None | Some("") => true,
-                Some(list) => list
-                    .split(',')
-                    .filter_map(|s| s.trim().parse::<u64>().ok())
-                    .any(|x| x == b),
-            };
-            if wanted(block_no) {
-                Some(PIPE_SEQ.fetch_add(1, Ordering::SeqCst))
-            } else {
-                None
-            }
-        }
-        None => None,
-    };
-    if let Some(s) = dump {
-        let dir = pipe_dir.as_deref().unwrap();
-        let pfx = format!("s{}_", s);
-        let input: Vec<u8> = data[..blocklen]
-            .iter()
-            .flat_map(|x| x.to_le_bytes())
-            .collect();
-        pipe_write(dir, &format!("{}input.bin", pfx), &input);
-        if s == 0 {
-            pipe_write(dir, &format!("{}rfvideo.bin", pfx), &pipe_cf(&spec.filters.rfvideo));
-            pipe_write(dir, &format!("{}fefm.bin", pfx), &pipe_cf(&spec.filters.fefm));
-            pipe_write(dir, &format!("{}frfhpf.bin", pfx), &pipe_cf(&spec.filters.frfhpf));
-            pipe_write(dir, &format!("{}mtf.bin", pfx), &pipe_cf(&spec.filters.mtf));
-            pipe_write(dir, &format!("{}fvideo.bin", pfx), &pipe_cf(&spec.filters.fvideo[0]));
-            pipe_write(dir, &format!("{}fvideo05.bin", pfx), &pipe_cf(&spec.filters.fvideo[1]));
-            pipe_write(dir, &format!("{}fvideoburst.bin", pfx), &pipe_cf(&spec.filters.fvideo[2]));
-        }
-        pipe_write(
-            dir,
-            &format!("{}mtf_level.bin", pfx),
-            &pipe_f64(&[mtf_level]),
-        );
-        if let Some(pow) = mtf_pow {
-            pipe_write(dir, &format!("{}mtf_pow.bin", pfx), &pipe_cf(pow));
-        }
-    }
+    // indata_fft = npfft.rfft(data[:blocklen]) -- f64 real transform.
+    let samples: Vec<f64> = data[..blocklen].iter().map(|&v| f64::from(v)).collect();
+    let indata_fft = ffi_ducc::rfft(&samples);
+    debug_assert_eq!(indata_fft.len(), nrf);
 
-    // Reusable work buffers for this block (see `Scratch`).
-    let mut sc = SCRATCH.with(|c| c.borrow_mut().take().unwrap_or_default());
-    let Scratch {
-        samples,
-        indata,
-        batch_spec,
-        demod_buf,
-        ..
-    } = &mut *sc;
-
-    // indata_fft = npfft.fft(data[:blocklen])  -- f64 (the f32 input samples
-    // are exact integers, identical to Python's int16-as-float64 input).
-    samples.clear();
-    samples.extend(data[..blocklen].iter().map(|&v| f64::from(v)));
-    ffi_ducc::fft_real_full_into(samples, indata);
-    st.mark(1);
-
-    // Batched inverse FFTs, in two groups per block. Four rows cover both: the
-    // early group is hilbert (row 0) + EFM (row 1), the late group is the three
-    // post-demod video channels (rows 0, 2 and 3, each a scalar `irfft`).
-    // Batching runs each transform ~1.83x faster than the per-transform call it
-    // replaces while staying bit-identical to it (see
-    // `ffi_ducc::ifft_batch_rows`). The two complex rows are adjacent so the
-    // early group can still be one `k = 2` batch: ducc's batch entry takes `k`
-    // *contiguous* rows, and odd batch sizes are strictly worse than even ones.
-    //
-    // Row 1 is filled here, with the block spectrum still live, and consumed
-    // after the early group: `demod_fft` overwrites `indata` in between.
-    //
-    // 7.4.0 moved *three* of the four filtered quantities to the half-spectrum
-    // domain: `rfhpf` and the three `FVideo` channels are real (`.real` of a
-    // Hermitian product, or an outright real filter), so the reference inverts
-    // them with `rfft`/`irfft` and never materialises their imaginary halves.
-    // `irfft` is **not** bit-identical to `ifft(...).real` --
-    // `irfft_matches_c2c_real_parts` in `ffi_ducc` pins that divergence -- so
-    // this is a deliberate move onto the 7.4.0 arithmetic, not an optimisation
-    // of the 7.3.0 one. It is the half of the restructure that buys the speed:
-    // three of the six real-inverse transforms keep their full cost.
-    //
-    // EFM did **not** move: 7.4.0 still computes
-    //     efm_out = npfft.ifft(indata_fft * Filters["Fefm"])
-    // on the *full* complex spectrum with a full-length `Fefm`, so its row stays
-    // a full `blocklen` complex inverse. Converting it to a half spectrum (as
-    // the first cut of this port did) is a real arithmetic change and shows up
-    // as a byte-length difference in `.efm`.
-    //
-    // Row 0 (hilbert) and row 1 (EFM) are the full complex rows. The
-    // half-spectrum rows are padded to `blocklen` as well, so the whole buffer
-    // keeps its old `4 * blocklen` shape -- no extra working set for the eight
-    // prefetch workers.
-    let rfft_len = blocklen / 2 + 1;
-    let stride = blocklen;
-    if batch_spec.len() < 4 * blocklen {
-        batch_spec.resize(4 * blocklen, Complex64::new(0.0, 0.0));
-    }
-
-    // The hilbert product is fused with the MTF power (when nonzero): per
-    // element the op sequence is exactly `np_cmul(np_cmul(v, f), mf)` — the
-    // same lane ops and rounding as the two-pass form — so the spectrum is
-    // bit-identical.
-    match mtf_pow {
-        Some(mf) => np_cmul3_slices(indata, &spec.filters.rfvideo, mf, &mut batch_spec[..blocklen]),
-        None => np_cmul_slices(indata, &spec.filters.rfvideo, &mut batch_spec[..blocklen]),
-    }
-    // Dropout-detection RF highpass, on the 7.4.0 half spectrum:
-    //     rfhpf = npfft.irfft(indata_fft[:n//2+1] * Frfhpf_rfft, n=blocklen)
-    // Python cuts with `video_rot` during field decode (delays set), and with 0
-    // during the setup fakedecode (delays not yet computed) — the caller passes
-    // the matching value. Built directly into its row, so no clone-then-overwrite
-    // pass and the same np_cmul arithmetic.
-    np_cmul_slices(
-        &indata[..rfft_len],
-        &spec.filters.frfhpf_rfft,
-        &mut batch_spec[ROW_RFHPF * stride..ROW_RFHPF * stride + rfft_len],
-    );
-    // EFM: efm_out = npfft.ifft(indata_fft * Fefm); clip to i16; cut. The
-    // *product* is parked in row 1 here, while the block spectrum is still live;
-    // its inverse FFT is the early group's, alongside hilbert's.
-    np_cmul_slices(
-        indata,
-        &spec.filters.fefm,
-        &mut batch_spec[ROW_EFM * stride..ROW_EFM * stride + blocklen],
-    );
-    st.mark(2);
-    // Early group: the complex `ifft` of the full hilbert spectrum (row 0), then
-    // the real inverse of the dropout-detection highpass (row 1).
-    //
-    // The complex one is batched (k=1 keeps the batch entry on the same scalar
-    // path `ifft` takes, and the row is already in place). The real inverse is
-    // a plain scalar `irfft`: ducc's in-place `c2r` cannot express a batch of
-    // half-spectrum rows, and the out-of-place form would need a second buffer
-    // -- see the note in `vendor/ducc_ffi.cc`. Scalar `irfft` is also exactly
-    // what the reference calls here, so this row is bit-exact by construction.
-    ffi_ducc::ifft_batch_rows_inplace(
-        2,
-        blocklen,
-        &mut batch_spec[ROW_HILBERT * stride..(ROW_EFM + 1) * stride],
-    );
-    {
-        let row = &mut batch_spec[ROW_RFHPF * stride..ROW_RFHPF * stride + rfft_len];
-        let real = ffi_ducc::irfft(row, blocklen);
-        for (c, v) in batch_spec[ROW_RFHPF * stride..ROW_RFHPF * stride + blocklen]
-            .iter_mut()
-            .zip(&real)
-        {
-            c.re = *v;
-            c.im = 0.0;
-        }
-    }
-    if let Some(s) = dump {
-        let rfhpf_f64: Vec<f64> = batch_spec[ROW_RFHPF * stride..ROW_RFHPF * stride + blocklen]
-            .iter()
-            .map(|v| v.re)
-            .collect();
-        pipe_write(
-            pipe_dir.as_deref().unwrap(),
-            &format!("s{}_rfhpf.bin", s),
-            &pipe_f64(&rfhpf_f64),
-        );
-    }
-    let rfhpf = cut_rfhpf(
-        &batch_spec[ROW_RFHPF * stride..ROW_RFHPF * stride + blocklen],
-        spec,
-        rotdelay,
-    );
-    st.mark(3);
-
-    // Analog audio stage 1: per-channel sliced bandpass demod.
-    let mut audio: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
-    for (ch, out) in audio.iter_mut().enumerate() {
-        let af = &spec.filters.audio[ch];
-        let nbins_half = af.nbins / 2;
-        *out = audio_stage1(
-            &indata[af.lowbin..af.lowbin + nbins_half],
-            &indata[blocklen - af.lowbin - nbins_half..blocklen - af.lowbin],
-            ch,
-            spec,
-            cut,
-        );
-    }
-
-    st.mark(6);
-    // indata_fft_filt = indata_fft * RFVideo  (* MTF**mtf_level when nonzero).
-    {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static LOGGED: AtomicBool = AtomicBool::new(false);
-        if !LOGGED.swap(true, Ordering::SeqCst) {
-            if let Some(p) = std::env::var_os("LD_DUMP_RFVIDEO") {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::File::create(&p) {
-                    for v in &spec.filters.rfvideo {
-                        let _ = writeln!(f, "{:.17e} {:.17e}", v.re, v.im);
-                    }
-                    let _ = writeln!(f, "fvideo0");
-                    for v in &spec.filters.fvideo[0] {
-                        let _ = writeln!(f, "{:.17e} {:.17e}", v.re, v.im);
-                    }
-                }
-            }
-        }
-    }
-    // The `RFVideo` (and optional MTF power) product was built into row 0 of
-    // the early batch, before the block spectrum was overwritten.
-    st.mark(7);
-    if let Some(s) = dump {
-        pipe_write(
-            pipe_dir.as_deref().unwrap(),
-            &format!("s{}_hilbert.bin", s),
-            &pipe_cf(&batch_spec[..blocklen]),
-        );
-    }
-    st.mark(8);
-    unwrap_hilbert_into(&batch_spec[..blocklen], spec.freq_hz, demod_buf);
-    if let Some(s) = dump {
-        pipe_write(
-            pipe_dir.as_deref().unwrap(),
-            &format!("s{}_demod.bin", s),
-            &pipe_f64(demod_buf),
-        );
-    }
-
-    // The raw channel comes off the *unclamped* demod (the reference reads
-    // `demod` before any clipped copy exists); the clamp then runs in place,
-    // holding exactly the values the reference's separate array held, and
-    // nothing reads the unclamped demod afterwards.
-    let demod_raw = f32_at_range(demod_buf, spec, cut);
-    // demod_fft = fft(clip(demod, 1500000, freq_hz * 0.75))
-    let freq_hz = spec.freq_hz;
-    for v in demod_buf.iter_mut() {
-        *v = (*v).clamp(1_500_000.0, freq_hz * 0.75);
-    }
-    st.mark(9);
-
-    // EFM (row 1): the clip is element-wise, so building only the kept range
-    // yields exactly the elements the full-length build then sliced out. It is
-    // taken here, before the late group, purely so the head owns every output
-    // that does not depend on `demod_fft` -- the row it reads is not written
-    // again, so the values and their order are unchanged.
-    let efm: Vec<i16> = {
-        let row = &batch_spec[ROW_EFM * stride..ROW_EFM * stride + blocklen];
-        let (start, end) = if cut {
-            let start = spec.blockcut.min(row.len());
-            let end = row.len().saturating_sub(spec.blockcut_end);
-            (start.min(end), end)
+    // rfhpf = irfft(indata_fft * Frfhpf_half, n=blocklen), cut with rotdelay.
+    let rfhpf_prod: Vec<Complex64> = indata_fft
+        .iter()
+        .zip(&filters.frfhpf_half)
+        .map(|(&a, &b)| np_cmul(a, b))
+        .collect();
+    let rfhpf_full = ffi_ducc::irfft(&rfhpf_prod, blocklen);
+    let rfhpf: Vec<f32> = {
+        let len = rfhpf_full.len() as i64;
+        let start_raw = spec.blockcut as i64 - rotdelay;
+        let stop_raw = -((spec.blockcut_end as i64) + rotdelay);
+        let start = start_raw.clamp(0, len) as usize;
+        let stop = if stop_raw < 0 {
+            (len + stop_raw).clamp(0, len) as usize
         } else {
-            (0, row.len())
+            stop_raw.clamp(0, len) as usize
         };
-        row[start..end]
+        if start >= stop {
+            Vec::new()
+        } else {
+            rfhpf_full[start..stop].iter().map(|&v| v as f32).collect()
+        }
+    };
+
+    // indata_fft_filt = indata_fft * RFVideo_half; PAL carriers notch; MTF.
+    let mut indata_filt: Vec<Complex64> = indata_fft
+        .iter()
+        .zip(&filters.rfvideo_half)
+        .map(|(&a, &b)| np_cmul(a, b))
+        .collect();
+    if let Some(fc) = &filters.fcutpal_half {
+        if pal_audio_carriers_present(&indata_fft, spec) {
+            for (a, &b) in indata_filt.iter_mut().zip(fc) {
+                *a = np_cmul(*a, b);
+            }
+        }
+    }
+    if let Some(resp) = mtf_response {
+        for (a, &b) in indata_filt.iter_mut().zip(resp) {
+            *a = np_cmul(*a, b);
+        }
+    }
+
+    // Half-rate analytic signal: ifft of the positive bins below Nyquist.
+    let hilbert = ffi_ducc::ifft(&indata_filt[..demod_len]);
+    let mut demod = unwrap_hilbert(&hilbert, freq_hz_demod);
+
+    // demod_raw: unfiltered demod written back over sample pairs.
+    let mut raw_full = vec![0.0f32; blocklen];
+    if demod_len > 0 {
+        for m in 0..demod_len {
+            raw_full[2 * m] = demod[m] as f32;
+        }
+        for m in 0..demod_len - 1 {
+            raw_full[2 * m + 1] = demod[m + 1] as f32;
+        }
+        raw_full[blocklen - 1] = demod[demod_len - 1] as f32;
+    }
+
+    // Clip in place; centre on blanking and cast to f32; single-precision rfft.
+    for v in demod.iter_mut() {
+        *v = v.clamp(1_500_000.0, freq_hz_demod * 0.75);
+    }
+    let centre = filters.fvideo_rfft_centre;
+    let centred: Vec<f32> = demod.iter().map(|&v| (v - centre) as f32).collect();
+    let spectrum = ffi_ducc::rfft_f32(&centred);
+    let nh = blocklen / 4 + 1;
+    debug_assert_eq!(spectrum.len(), nh);
+
+    // Product of the single-precision spectrum with each stack row
+    // (complex64 multiply with numpy's fmaf arithmetic), zero-padded to
+    // blocklen/2+1 for the full-length inverse.
+    let channels = filters.fvideo_rfft32.len();
+    let padded = blocklen / 2 + 1;
+    let mut prod: Vec<Complex32> = vec![Complex32::new(0.0, 0.0); channels * padded];
+    for (c, row) in filters.fvideo_rfft32.iter().enumerate() {
+        let base = c * padded;
+        for k in 0..nh {
+            let a = spectrum[k];
+            let b = row[k];
+            let re = a.re.mul_add(b.re, -(a.im * b.im));
+            let im = a.re.mul_add(b.im, a.im * b.re);
+            prod[base + k] = Complex32::new(re, im);
+        }
+    }
+    let mut video_results = vec![0.0f32; channels * blocklen];
+    ffi_ducc::irfft_f32_batch_rows_strided(channels, blocklen, &prod, padded, &mut video_results);
+    for (c, &dc) in filters.fvideo_rfft_dc.iter().enumerate() {
+        if dc != 0.0 {
+            let base = c * blocklen;
+            for v in &mut video_results[base..base + blocklen] {
+                *v += dc;
+            }
+        }
+    }
+    let demod_out = cut_f32_slice(&video_results[..blocklen], spec, cut);
+    let demod_05 = cut_f32_slice(&video_results[blocklen..2 * blocklen], spec, cut);
+    let demod_burst = cut_f32_slice(&video_results[2 * blocklen..3 * blocklen], spec, cut);
+    let demod_pilot = if channels > 3 {
+        cut_f32_slice(&video_results[3 * blocklen..4 * blocklen], spec, cut)
+    } else {
+        Vec::new()
+    };
+    let demod_raw = cut_f32_slice(&raw_full, spec, cut);
+
+    // EFM: one real inverse of the one-sided half-spectrum filter.
+    let efm_prod: Vec<Complex64> = indata_fft
+        .iter()
+        .zip(&filters.fefm_half)
+        .map(|(&a, &b)| np_cmul(a, b))
+        .collect();
+    let efm_full = ffi_ducc::irfft(&efm_prod, blocklen);
+    let (es, ee) = kept_range(efm_full.len(), spec, cut);
+    let efm: Vec<i16> = if es >= ee {
+        Vec::new()
+    } else {
+        efm_full[es..ee]
             .iter()
-            .map(|v| (v.re.clamp(-32768.0, 32767.0)) as i16)
+            .map(|&v| v.clamp(-32768.0, 32767.0) as i16)
             .collect()
     };
-    if let Some(s) = dump {
-        let efm_f64: Vec<f64> = batch_spec[ROW_EFM * stride..ROW_EFM * stride + blocklen]
-            .iter()
-            .map(|v| v.re)
-            .collect();
-        pipe_write(
-            pipe_dir.as_deref().unwrap(),
-            &format!("s{}_efm.bin", s),
-            &pipe_f64(&efm_f64),
-        );
-    }
 
-    // The clamped series leaves the scratch: the tail (CPU or device) owns it
-    // now, and the next block on this thread resizes `demod_buf` again.
-    let demod_clamped = std::mem::take(demod_buf);
-    (
-        DemodHead {
-            rfhpf,
-            efm,
-            audio,
-            demod_raw,
-            demod_clamped,
-        },
-        dump,
-        sc,
-    )
-}
-
-/// The late group on the CPU: `demod_fft`, the three post-demod half-spectrum
-/// filters, their inverses, and the per-channel cut to f32.
-fn late_group_cpu(
-    head: &DemodHead,
-    spec: &DemodSpecRef,
-    cut: bool,
-    sc: &mut Scratch,
-    dump: Option<usize>,
-) -> [Vec<f32>; 3] {
-    let blocklen = spec.blocklen;
-    let rfft_len = blocklen / 2 + 1;
-    let stride = blocklen;
-    let Scratch {
-        indata,
-        batch_spec,
-        real_batch,
-        ..
-    } = sc;
-    // `demod_fft`, written over `indata`: that spectrum is dead here (the audio
-    // slice and the video-filter product were its last users).
-    ffi_ducc::fft_real_full_into(&head.demod_clamped, indata);
-    let pipe_dir: Option<String> = match dump {
-        Some(_) => std::env::var_os("LD_DUMP_PIPE").map(|p| p.to_string_lossy().into_owned()),
-        None => None,
-    };
-    if let (Some(s), Some(dir)) = (dump, pipe_dir.as_deref()) {
-        pipe_write(dir, &format!("s{}_demod_fft.bin", s), &pipe_cf(indata));
-    }
-
-    // Late group: the three post-demod half-spectrum filters, each carrying its
-    // own FIR delay as a phase ramp (7.4.0 folded the time-domain `np.roll` into
-    // the filter). Each product is built straight into its row (same np_cmul
-    // arithmetic, no per-channel clone of the demod spectrum) and the three real
-    // inverses are scalar `irfft` calls -- the reference's own call, and the
-    // only bit-exact way to invert a half-spectrum row (`vendor/ducc_ffi.cc`).
-    let (cstart, cend) = kept_range(indata.len(), spec, cut);
-    for (i, filter) in spec.filters.fvideo_rfft.iter().enumerate() {
-        let row = VIDEO_ROWS[i];
-        np_cmul_slices(
-            &indata[..rfft_len],
-            filter,
-            &mut batch_spec[row * stride..row * stride + rfft_len],
-        );
-    }
-    // Two of the three inverses go through the batched real-inverse entry: a
-    // pair transforms at ~1.6x per transform (236 us against 371 at
-    // n = blocklen) and `irfft_batch_matches_scalar_transforms` pins the batch
-    // bit-identical to the scalar `irfft` the reference calls. k = 2 is the
-    // measured sweet spot -- three in one call is slower per transform than a
-    // pair (311 us, odd groups lose) -- so the third channel stays scalar.
-    real_batch.resize(2 * blocklen, 0.0);
-    ffi_ducc::irfft_batch_rows_strided(
-        2,
-        blocklen,
-        &batch_spec[VIDEO_ROWS[0] * stride..],
-        stride,
-        real_batch,
-    );
-    for (i, row_idx) in VIDEO_ROWS.iter().take(2).enumerate() {
-        let real = &real_batch[i * blocklen..(i + 1) * blocklen];
-        for (c, v) in batch_spec[*row_idx * stride..*row_idx * stride + blocklen]
-            .iter_mut()
-            .zip(real)
-        {
-            c.re = *v;
-            c.im = 0.0;
+    // Analog audio stage 1: slice the rfft half via conjugate symmetry,
+    // multiply by filt1, inverse c2c, unwrap, add low_freq, cast f32, cut/fdiv.
+    let mut audio: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+    let fdiv = filters.audio_fdiv.max(1);
+    for (ch, out) in audio.iter_mut().enumerate() {
+        let af = &filters.audio[ch];
+        let nbins_half = af.nbins / 2;
+        let lowbin = af.lowbin;
+        let highbin = lowbin + nbins_half;
+        let mut sliced: Vec<Complex64> = Vec::with_capacity(af.nbins);
+        sliced.extend_from_slice(&indata_fft[lowbin..highbin]);
+        for j in (lowbin + 1..highbin + 1).rev() {
+            let c = indata_fft[j];
+            sliced.push(Complex64::new(c.re, -c.im));
         }
-    }
-    {
-        let row_idx = VIDEO_ROWS[2];
-        let row = &mut batch_spec[row_idx * stride..row_idx * stride + rfft_len];
-        let real = ffi_ducc::irfft(row, blocklen);
-        for (c, v) in batch_spec[row_idx * stride..row_idx * stride + blocklen]
-            .iter_mut()
-            .zip(&real)
-        {
-            c.re = *v;
-            c.im = 0.0;
+        let mut a1_in = Vec::with_capacity(af.nbins);
+        for (&v, &f) in sliced.iter().zip(&af.filt1) {
+            a1_in.push(np_cmul(v, f));
         }
+        let a1 = ffi_ducc::ifft(&a1_in);
+        let a1u = unwrap_hilbert(&a1, af.a1_freq);
+        let a1u_f32: Vec<f32> = a1u.iter().map(|&v| (v + af.low_freq) as f32).collect();
+        let cut_start = (spec.blockcut / fdiv).min(a1u_f32.len());
+        let cut_end = a1u_f32.len().saturating_sub(spec.blockcut_end / fdiv);
+        *out = if cut && cut_start < cut_end {
+            a1u_f32[cut_start..cut_end].to_vec()
+        } else {
+            a1u_f32
+        };
     }
 
-    // Consume the late batch: each channel is cut/rolled and converted straight
-    // to f32, identical arithmetic to the per-channel form.
-    let mut out: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for (i, (dst, _filter)) in out.iter_mut().zip(spec.filters.fvideo.iter()).enumerate() {
-        // Same row map as the late group's products: the two loops must agree or
-        // a channel is gathered from another channel's row (a `demod_05` read
-        // from the EFM row is silent data corruption, not a rounding error).
-        let row = VIDEO_ROWS[i];
-        let ch_out = &batch_spec[row * stride..row * stride + blocklen];
-        if let (Some(s), Some(dir)) = (dump, pipe_dir.as_deref()) {
-            if i < 2 {
-                pipe_write(
-                    dir,
-                    &format!(
-                        "s{}_{}.bin",
-                        s,
-                        if i == 0 { "out_video" } else { "out_video05" }
-                    ),
-                    &pipe_f64(&ch_out.iter().map(|v| v.re).collect::<Vec<f64>>()),
-                );
-            }
-        }
-        // No roll here: 7.4.0 folded each channel's FIR delay into its
-        // half-spectrum filter as a phase ramp (`FVideo_rfft`), so the inverse
-        // FFT output is *already* aligned and the reference gathers it plainly.
-        // Rolling again would double-shift `demod_05`/`demod_burst`.
-        *dst = rolled_f32_range(ch_out, 0, cstart, cend);
-    }
-    out
-}
-
-/// Join a head with its three late-group channels into a decoded block.
-pub(crate) fn demod_assemble(head: DemodHead, videos: [Vec<f32>; 3]) -> BlockDecode {
-    let [demod, demod_05, demod_burst] = videos;
     BlockDecode {
         video: VideoChannels {
-            demod,
-            demod_raw: head.demod_raw,
+            demod: demod_out,
+            demod_raw,
             demod_05,
             demod_burst,
-            audio: head.audio,
-            efm: head.efm,
+            demod_pilot,
+            audio,
+            efm,
         },
-        rfhpf: head.rfhpf,
+        rfhpf,
     }
 }
 
-/// Analog audio stage 1 of one channel, from the two runs of the block
-/// spectrum it slices (`fft_do_slice`): bins `lowbin..lowbin + nbins/2` and
-/// the mirrored run below `blocklen - lowbin`.
+/// Analog audio stage 1 of one channel from two runs of the full block
+/// spectrum (kept for the GPU modules; the CPU kernel slices the rfft half).
 pub(crate) fn audio_stage1(lo: &[Complex64], hi: &[Complex64], ch: usize, spec: &DemodSpecRef, cut: bool) -> Vec<f32> {
     let af = &spec.filters.audio[ch];
     let fdiv = spec.filters.audio_fdiv;
     let nbins_half = af.nbins / 2;
-    // Slice-and-multiply fused: the previous shape materialised the slice
-    // copy only to overwrite every element with the filt1 product. The
-    // per-element arithmetic (np_cmul) and the slice order are unchanged —
-    // the two contiguous runs of the reference's `chain` are now two
-    // appends, which also drops the intermediate `Vec` and its ifft input
-    // copy.
     let mut sliced: Vec<Complex64> = Vec::with_capacity(af.nbins);
     np_cmul_extend(lo, &af.filt1[..nbins_half], &mut sliced);
     np_cmul_extend(hi, &af.filt1[nbins_half..af.nbins], &mut sliced);
     let a1 = ffi_ducc::ifft(&sliced);
-    // a1u = unwrap_hilbert(a1, a1_freq) + low_freq
     let a1u = unwrap_hilbert(&a1, af.a1_freq);
     let a1u_f32: Vec<f32> = a1u.iter().map(|&v| (v + af.low_freq) as f32).collect();
-    // Cut scaled by fdiv.
     let cut_start = (spec.blockcut / fdiv).min(a1u_f32.len());
     let cut_end = a1u_f32.len().saturating_sub(spec.blockcut_end / fdiv);
     if cut && cut_start < cut_end {
@@ -1137,47 +837,54 @@ pub(crate) fn audio_stage1(lo: &[Complex64], hi: &[Complex64], ch: usize, spec: 
     }
 }
 
-/// Demodulate only the 0.5 MHz path (port of `demodblock_sync`), used for
-/// vertical-sync detection.
+/// Demodulate only the 0.5 MHz path (port of 8.0 `demodblock_sync`).
 #[allow(dead_code)]
 pub(crate) fn demod_block_sync(data: &[f32], spec: &DemodSpecRef, cut: bool) -> Vec<f32> {
     let blocklen = spec.blocklen;
-    let indata_fft = ffi_ducc::fft_real_full(&data[..blocklen].iter().map(|&v| f64::from(v)).collect::<Vec<f64>>());
-
-    let mut filtered = indata_fft;
-    for (v, &f) in filtered.iter_mut().zip(&spec.filters.rfvideo) {
-        *v = np_cmul(*v, f);
-    }
-
-    let hilbert = ffi_ducc::ifft(&filtered);
-    let demod = unwrap_hilbert(&hilbert, spec.freq_hz);
-
-    let freq_hz = spec.freq_hz;
-    let clipped: Vec<f64> = demod
+    let demod_len = blocklen / 2;
+    let freq_hz_demod = spec.freq_hz / 2.0;
+    let filters = &spec.filters;
+    let samples: Vec<f64> = data[..blocklen].iter().map(|&v| f64::from(v)).collect();
+    let indata_fft = ffi_ducc::rfft(&samples);
+    let filtered: Vec<Complex64> = indata_fft
         .iter()
-        .map(|&d| d.clamp(1_500_000.0, freq_hz * 0.75))
+        .zip(&filters.rfvideo_half)
+        .map(|(&a, &b)| np_cmul(a, b))
         .collect();
-    let demod_fft = ffi_ducc::fft_real_full(&clipped);
-
-    let mut out_spec = demod_fft;
-    for (v, &f) in out_spec.iter_mut().zip(&spec.filters.fvideo05) {
-        *v = np_cmul(*v, f);
+    let hilbert = ffi_ducc::ifft(&filtered[..demod_len]);
+    let demod = unwrap_hilbert(&hilbert, freq_hz_demod);
+    let centre = filters.fvideo_rfft_centre;
+    let clipped: Vec<f32> = demod
+        .iter()
+        .map(|&d| (d.clamp(1_500_000.0, freq_hz_demod * 0.75) - centre) as f32)
+        .collect();
+    let spectrum = ffi_ducc::rfft_f32(&clipped);
+    let nh = blocklen / 4 + 1;
+    let padded = blocklen / 2 + 1;
+    let row = &filters.fvideo_rfft32[1];
+    let mut prod: Vec<Complex32> = vec![Complex32::new(0.0, 0.0); padded];
+    for k in 0..nh {
+        let a = spectrum[k];
+        let b = row[k];
+        prod[k] = Complex32::new(
+            a.re.mul_add(b.re, -(a.im * b.im)),
+            a.re.mul_add(b.im, a.im * b.re),
+        );
     }
-    let out_f64: Vec<f64> = ffi_ducc::ifft(&out_spec).iter().map(|v| v.re).collect();
-    let mut sync: Vec<f32> = out_f64.iter().map(|&v| v as f32).collect();
-
-    // np.roll(sync, -f05_offset)
-    let offset = spec.filters.f05_offset;
-    if !sync.is_empty() {
-        let n = offset % sync.len();
-        sync.rotate_left(n);
+    let mut out = vec![0.0f32; blocklen];
+    ffi_ducc::irfft_f32_batch_rows_strided(1, blocklen, &prod, padded, &mut out);
+    let dc = filters.fvideo_rfft_dc[1];
+    if dc != 0.0 {
+        for v in &mut out {
+            *v += dc;
+        }
     }
-
     if cut {
-        sync = cut_block(&sync, spec);
+        out = cut_block(&out, spec);
     }
-    sync
+    out
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

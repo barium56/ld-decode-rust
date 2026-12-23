@@ -694,7 +694,7 @@ impl GpuDemodExact {
         ) {
             if let Some(i) = blocks.iter().position(|b| b.0 == want) {
                 let dir = std::path::Path::new(&dir);
-                let mut dump = |name: &str, buf: usize, count: usize| -> Result<()> {
+                let dump = |name: &str, buf: usize, count: usize| -> Result<()> {
                     let mut v = vec![0.0f64; count];
                     q.read(dg.buf(buf), i * count * 8, &mut v)?;
                     let mut bytes = Vec::with_capacity(count * 8);
@@ -780,6 +780,7 @@ impl GpuDemodExact {
                         demod: cl(0),
                         demod_05: cl(1),
                         demod_burst: cl(2),
+                        demod_pilot: Vec::new(),
                         demod_raw: cl(3),
                         audio,
                         efm: efm[b * clen..(b + 1) * clen].to_vec(),

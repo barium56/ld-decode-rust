@@ -1,79 +1,77 @@
 # ld-decode-rust
 
-A from-scratch Rust port of the NTSC LaserDisc RF decoder from
-[ld-decode](https://github.com/happycube/ld-decode) 7.4.0, byte-identical to the
-Python original on `.tbc`, `.pcm` and `.efm`.
+A from-scratch Rust port of the [ld-decode](https://github.com/happycube/ld-decode)
+Laserdisc RF decoder, tracking the **8.0.0** Python reference. The port targets
+byte-identical `.tbc`, `.pcm`, `.efm`, `.cvbs`, `_audio_0.wav` and `.prefm`
+files and logically identical SQLite sidecars (`.tbc.db`, `.meta`,
+`.dropouts.meta`, `.efm.meta`: same tables and rows; page layout differs).
 
-The goal is not "a decoder that produces similar pictures" but one that produces
-**byte-identical output files**: the same `.tbc` luma, the same `.pcm` audio, the
-same `.efm` digital-audio bits, the same `.tbc.json` metadata. Every change is
-measured against that bar, and a change that moves a single byte is a bug, not a
-rounding detail. Speed is the reason the port exists; parity is the constraint it
-is built under.
+Every numeric path reproduces what the reference's bundled library versions
+compute — scipy 1.18.1 / numpy 2.5.3 / numba 0.68 arithmetic, not merely
+mathematically equivalent code. A change that moves a single output byte is a
+bug.
 
 ## What it does today
 
-- **NTSC and PAL are both byte-parity targets.** PAL (`--PAL`/`-p`) is ld-decode
-  7.4's `FieldPAL`: pilot-based lineloc refinement, 312/313-line fields,
-  burst-phase field numbering, PAL dropout thresholds, the PAL filter bank and
-  audio carriers, and PAL VITS metrics. Its full-disc byte parity is part of the
-  verified list below; the one PAL option not ported is
-  `--V4300D_notch_filter`.
-- **Byte-parity verified end-to-end** on six full-disc paths:
-  - `s16` capture (168,800 fields) — 4/4 outputs identical.
-  - `.ddd.flac` from frame 300 (168,566 fields) — 4/4 outputs identical.
-  - Pioneer GGV1069 `.ldf` (50,722 fields) — 4/4 outputs identical.
-  - Diamond Time CLV `.ldf` (71,710 fields) — 4/4 outputs identical.
-  - GGV1016 CAV `.ldf` (108,576 fields) — 4/4 outputs identical.
-  - GGV1011 CAV **PAL** side 1 `.ldf` (48,260 fields) — 4/4 outputs identical,
-    `.tbc.db` content-identical in every table.
-- **Roughly 9–20x faster than the Python reference.** About 46 FPS for raw `s16`
-  (`-t 8`) and ~45 FPS for `.ldf` (`-t 10`/`11`) on a Ryzen 7 5800X3D over a
-  10,000-field window, against ~2–5 FPS for Python 3.12 + numpy + scipy on the
-  same box. The full GGV1069 `.ldf` takes 575 s (44.1 FPS). **PAL is a little
-  slower:** the full GGV1011 PAL side 1 takes 753 s (32.0 FPS at the default
-  thread count), because a PAL field carries ~20% more pixels and its
-  pilot-based lineloc refinement and burst-phase field numbering add transforms
-  per field. With `--gpu` the whole demodulator runs on an OpenCL device
-  instead: ~62 FPS on a 400-frame window that does 46 on the CPU, and ~48 FPS
-  single-threaded against 10 — see [GPU speeds](#gpu-speeds). FPS is only
-  meaningful with the machine otherwise idle and the output disk not full.
-- Produces `.tbc`, `.tbc.json`, `.pcm`, `.efm` and `.tbc.db`, plus a `.log` that
-  mirrors the console output.
+- **NTSC and PAL** are both supported and parity targets (`--PAL`/`-p`).
+- **CVBS output is the default** like 8.0: `<out>.cvbs` (`CVBS_U16_4FSC` for
+  NTSC, `CVBS_U10_4FSC` for PAL), `<out>.meta`, `<out>_audio_0.wav` (48 kHz
+  24-bit stereo), `<out>.efm` with confidence bytes and its `.efm.meta`,
+  `<out>.dropouts.meta` when dropouts exist, and `.prefm` with `--preEFM`.
+  `--cvbs-encoding` and `--cvbs-legacy-origin` are supported; `--tbc` selects
+  the legacy `.tbc`/`.tbc.db`/`.pcm`/`.efm` output (plus `.prefm` and `.log`).
+  **8.0 emits no `.tbc.json`**, and neither does this port.
+- Implements the 8.0 decoder changes: timing-recovery EFM demodulator by default
+  (with confidence packing and `--tbc_efm`), legacy PLL with fast-reacquire
+  gearshift (`--efm_demod pll`), auto de-emphasis / chroma / differential-gain
+  servos, 2T MTF servo controls, optional calibration pass
+  (`--calibration_frames`), fractional `--start` and `--start_fileloc`, and the
+  8.0 audio rate options.
+- Verified byte-identical on PAL and NTSC captures (`.tbc`, `.pcm`, `.efm`,
+  `.prefm`, `.cvbs`, `_audio_0.wav`) and `ALL MATCH` on `.tbc.db` and the CVBS
+  SQLite sidecars, including the 8.0 flag combinations
+  `--efm_conf on`, `--efm_demod pll`, `--tbc_efm`, `--preEFM`,
+  `--ntsc_audio_rate`, `--analog_audio_frequency`, `--start` (fractional),
+  `--start_fileloc`, filter overrides, `--no_auto_chroma`, `--deemp_strength`,
+  `--deemp_low`/`--deemp_high`, `--no_chroma_dg`, `--calibration_frames`,
+  `--cvbs-encoding`, `--cvbs-legacy-origin`, `--NTSCJ`, `--noEFM`,
+  `--disable_analog_audio` and `--tbc`.
+
+### Not ported yet
+
+- **GPU demodulation** (`--gpu`, `--gpu-fast`): the 8.0 demodulator kernel and
+  filter bank changed, so the flags currently return a clear error.
+- AC3 audio (`--AC3`), RF echo cancellation (`--rf_echo`, `--rf_echo_cancel`),
+  `--RF_TBC`, `--write-test-ldf`, PAL V4300D clock-spur filtering,
+  `--vits_white_level`, `--verboseVITS`, and `--mtf_servo_reference staircase`.
+  These are parsed and refused with a clear message when enabled.
 
 ## Quick start
 
-Supported on **Windows x86-64 and Linux x86-64** (see
-[Platform support](#platform-support)). One binary per platform; the only
-runtime dependency is `ffmpeg` for the FLAC-family inputs.
+Supported on **Windows x86-64 and Linux x86-64**.
 
 Prerequisites:
 
-- Rust **nightly** (`rustup toolchain install nightly-2026-10-29`, the
-  toolchain CI and the release artifacts are built with).
+- Rust (the toolchain CI and release artifacts use).
 - A C++17 compiler for the vendored ducc0 FFT (`build.rs`):
-  - **Windows**: the MSVC toolchain plus LLVM's `clang-cl` on `PATH`.
-  - **Linux**: `clang++` (preferred) or `g++`, and the C++ standard library
-    headers — `sudo apt install build-essential clang`. Override with `CXX=...`.
-- `ffmpeg` on `PATH` for `.flac` / `.ddd.flac` and Ogg `.ldf` inputs; the `.ldf`
-  path falls back to the in-process claxon decoder with `LD_NO_FFMPEG=1`. Raw
-  `.s16`/`.r16`/`.u16`/`.r8`/`.u8`/`.s8`/`.rf`/`.r30`/`.lds` decoding needs
-  nothing else.
+  - **Windows**: MSVC plus LLVM's `clang-cl` on `PATH`.
+  - **Linux**: `clang++` (or `g++`) and the C++ standard library headers.
+- `ffmpeg` on `PATH` for `.flac`/`.ldf` inputs; `.ldf` falls back to the
+  in-process claxon decoder with `LD_NO_FFMPEG=1`.
 
 ```bash
-cargo build --release    # target/release/ld-decode.exe on Windows, ld-decode elsewhere
+cargo build --release
 
-# whole file
-target/release/ld-decode -t 10 "capture.ddd.flac" out
+# PAL capture, 3 frames from the start
+target/release/ld-decode --PAL --tbc -t 8 -s 0 -l 3 "capture.ldf" out
 
-# start at frame 1000, decode 1000 frames (frames, not samples; 2 fields each)
-target/release/ld-decode -t 10 -s 1000 -l 1000 "capture.s16" out
+# NTSC capture, 1000 frames from frame 1000
+target/release/ld-decode -t 8 -s 1000 -l 1000 "capture.s16" out
 ```
 
-`-t` matters because the demodulation pool is throughput-bound: raising it past
-the physical core count loses, and the optimum moves with the input. On an
-8-core/16-thread machine, `s16` peaks around `-t 8` (~46 FPS) and `.ldf` at
-`-t 10`/`11` (~45 FPS). The default is `logical * 5 / 8` (minimum 2).
+The default output is CVBS, as in 8.0; add `--tbc` to write the legacy
+`.tbc`/`.tbc.db` files. `-t 0` (the default) chooses worker count from physical cores as
+`min(max(cores - 2, 1), 10)`; an explicit `-t N` overrides it.
 
 ## Command line
 
@@ -81,88 +79,70 @@ the physical core count loses, and the optimum moves with the input. On an
 ld-decode [OPTIONS] <INFILE> <OUTFILE>
 ```
 
-Running with no arguments prints the same usage text as `--help`.
-
-`INFILE` is a file, or `-` for stdin (stdin needs `--format`; `-s`/`-S` can only
-move forward there). `OUTFILE` is the base name for the outputs (`out` produces
-`out.tbc`, `out.tbc.json`, `out.pcm`, `out.efm`, `out.tbc.db` and `out.log`).
-
-`OUTFILE` may also be `-`, which streams the `.tbc` picture to stdout as raw
-little-endian `uint16` and disables every sidecar output (the console log moves
-to stderr). The bytes are identical to a normal run's; if the reader at the
-other end closes the pipe early, the decode stops immediately with an error.
+Running with no arguments prints `--help`. `INFILE` is a file or `-` for stdin
+(needs `--format`). `OUTFILE` is the base name for outputs (`out` produces
+`out.cvbs`, `out.meta`, `out_audio_0.wav`, `out.efm`, `out.efm.meta`,
+optionally `out.dropouts.meta`, `out.prefm`, and `out.log`; with `--tbc`:
+`out.tbc`, `out.tbc.db`, `out.pcm`, `out.efm`, optionally `out.prefm`, and
+`out.log`). `OUTFILE` may be `-` to stream raw little-endian `uint16` `.tbc`
+pixels to stdout with no sidecars.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `-s`, `--start <n>` | `0` | Rough jump to **frame** `n` of the capture (2 fields per frame). |
-| `-l`, `--length <n>` | until EOF | Decode at most `n` **frames**. |
-| `-S`, `--seek <n>` | off | Seek to a specific VBI frame number; needs readable CAV/CLV frame codes and fails gracefully without them. Scans from `-s` when it is non-zero, otherwise straight from the target frame (like the reference). |
-| `-j`, `--NTSCJ` | off | Source is NTSC-J (0 IRE black): `black16bIre` stays at the 0 IRE level instead of NTSC's 7.5 IRE setup. Also spelled `--ntscj` / `--ntsc-j`. |
-| `-t`, `--threads <n>` | `logical * 5 / 8`, min 2 | Demodulation worker threads; the serial tail's parallel sections get a quarter of this (the reference defaults to `4`). |
-| `--format <fmt>` | from the extension | Input sample format (required for stdin): `s16`, `r16`/`u16`, `r8`/`u8`, `s8`, `rf`, `lds`, `r30`, `ldf`, `flac`. |
-| `--inputfreq <MHz>` | from FLAC metadata, else `40` | Input sample rate; a capture's declared kHz rate is its RF rate in MHz. |
-| `--mtf <x>` | `1.0` | MTF compensation multiplier. |
-| `--mtf-offset <x>` | `0.0` | MTF compensation offset. |
-| `--deemp-str <x>` | `1.0` | De-emphasis strength multiplier. |
-| `--deemp <high,low>` | reference constants | De-emphasis time constants in microseconds. |
-| `--no-agc` | off | Disable automatic gain control. |
-| `--no-dod` | off | Disable dropout detection. |
-| `--ntsc-color-notch` | off | Notch filter on the decoded video, reduces colour wobble. |
+| `-v`, `--version` | | Print the port version (`8.0.0`) and exit. |
+| `-p`, `--PAL`, `--pal` | off | PAL (625/25) source. Cannot be combined with `--NTSC`/`--NTSCJ`. |
+| `-n`, `--NTSC`, `--ntsc` | default | NTSC source. |
+| `-j`, `--NTSCJ` | off | NTSC-J (0 IRE black). |
+| `--tbc` / `--cvbs` | CVBS | Last one wins. `--cvbs` writes `<out>.cvbs`/`.meta`/`_audio_0.wav` (the 8.0 default); `--tbc` writes the legacy `.tbc`/`.tbc.db`/`.pcm` output. |
+| `--cvbs-encoding <preset>` | auto | CVBS sample encoding: `CVBS_U10_4FSC` or `CVBS_U16_4FSC`. Auto: U10 for PAL (pilot bursts need headroom), U16 for NTSC. |
+| `--cvbs-legacy-origin` | off | Keep the decoder's own line origin in CVBS frames instead of aligning them to 0H; noted in `.meta` capture_notes. |
+| `-m`, `--MTF <f>` | `1.0` | MTF compensation multiplier. |
+| `--MTF_offset <f>` | `0` | MTF compensation offset. |
+| `--no_mtf_servo` | off | Disable the 2T MTF servo. |
+| `--mtf_servo_reference <ref>` | default | `staircase` or `2t`; `staircase` is not ported. |
+| `--calibration_frames <n>` | `0` | Extra look-ahead frames for the calibration pass. |
+| `--no_auto_chroma` | off | Disable the inverse-MTF chroma correction and its burst servo. |
+| `--no_chroma_dg` | off | Disable the chroma differential-gain/phase servo. |
+| `--deemp_strength <f>` | system default | De-emphasis strength (NTSC 0.96, PAL 1.0); disarms the burst servo. |
+| `--deemp_low <us>` / `--deemp_high <us>` | `0` / `0` | Custom de-emphasis time constants (0 keeps defaults). |
+| `-f`, `--frequency <FREQ>` | input / 40 | RF sample rate; bare number is MHz, or suffix `Hz`/`kHz`/`MHz`/`GHz`/`fSC`/`fSCPAL`. |
+| `--analog_audio_frequency <hz>` | `44100` | Analog audio output rate; `0` disables audio. CVBS output always uses 48 kHz (24-bit stereo WAV). |
+| `--ntsc_audio_rate` | off | NTSC only: HSYNC-locked audio (`-2.8` samples/line); warns and is ignored for PAL. |
+| `--disable_analog_audio`, `--disable_analogue_audio`, `--daa` | off | Disable analog audio output. |
+| `--noAGC` | off | Disable automatic gain control. |
+| `--noDOD` | off | Disable dropout detection. |
+| `-N`, `--NTSC_color_notch_filter` | off | NTSC video colour-notch filter. |
 | `--lowband` | off | Lower-bandwidth (lowband) decode settings. |
-| `--gpu` | off | Run the whole FM demodulator on an OpenCL device, bit-identical to the CPU kernel. See [GPU demodulation](#gpu-demodulation). |
-| `--gpu-fast` | off | The quicker, differently-rounded GPU demodulator; not bit-exact. See below. |
-| `--gpu-precision <p>` | `double` | `single` runs the `--gpu-fast` demodulator in f32: faster on consumer cards with little f64 throughput, further from the reference. `--gpu` is always double. |
-| `--no-efm` | off | Skip the EFM (digital audio) output. |
-| `--disable-analog-audio` | off | Skip analog audio decoding. |
+| `-s`, `--start <frame>` | `0` | Rough jump to frame `n` (float accepted, 2 fields/frame). |
+| `--start_fileloc <sample>` | off (`-1`) | Absolute input sample to start at. |
+| `-l`, `--length <frames>` | `110000` | Limit decode to `n` frames (2 fields per frame). |
+| `-S`, `--seek <frame>` | off (`-1`) | Seek to a VBI frame number. |
+| `--ignoreleadout` | off | Keep decoding after the lead-out mark. |
+| `--noEFM` | off | Disable EFM output. |
+| `--preEFM` | off | Write the raw pre-TBC EFM waveform to `<out>.prefm`. |
+| `--tbc_efm` | off | Time-base-correct the EFM waveform onto the video line grid. |
+| `--efm_demod <mode>` | `timing` | EFM demodulator: `timing` or `pll`. |
+| `--efm_conf <mode>` | `auto` | EFM confidence packing: `auto`, `on` or `off` (TBC output packs on `on`; CVBS `.efm` always packs confidence and warns on `off`). |
+| `--efm_eq_taps <n>` | `0` | Adaptive equaliser taps for the timing demodulator. |
+| `--wow_level_adjust_smoothing <f>` | `0` | Wow adjustment smoothing. |
+| `--wow_interpolation_method <m>` | `linear` | `linear`, `quadratic` or `cubic`. |
+| `--video_bpf_low <FREQ>` / `--video_bpf_high <FREQ>` | default | Video BPF edges (converted to Hz). |
+| `--video_lpf <FREQ>` | default | Video low-pass frequency (converted to Hz). |
+| `--video_lpf_order <n>` | `-1` | Video low-pass order (`>= 1`; `-1` keeps default). |
+| `--audio_filterwidth <FREQ>` | default | Analog audio filter width (converted to Hz). |
+| `--tolerant-speculation` | off | With `-t > 1`, opt in to 8.0's tolerant speculative field handling (dead-band tracking trims on in-flight fields and inline window-mismatch rejects). Without it, fields decode with current parameters. |
+| `--exact-speculation` | off | With `-t > 1`, require exact parameter matches on speculative fields (the default; overrides `--tolerant-speculation`). |
+| `--demod-threads-only` | off | With `-t > 1`, keep block demodulation on threads and disable speculative field jobs. |
+| `--V4300D_no_defer`, `--use_profiler` | off | Accepted; process/profiling options with no output effect. |
+| `--gpu`, `--gpu-fast`, `--gpu-precision <p>` | off | Not ported in 8.0; returns an error. |
+| `--format <fmt>` | inferred | Input sample format override (required for stdin). |
 
-Short flags are the reference's exactly: `-t` is threads and `-j` is NTSC-J
-(`-j` was `--threads` in this port before 2026-10-17, so older command lines
-need `-t`).
-
-### GPU demodulation
-
-`--gpu` runs the whole FM demodulator on an OpenCL device (the driver's OpenCL
-runtime, loaded at start-up; nothing to install or link), with the reference's
-arithmetic: every transform runs ducc's own 1-D plan (`decode/ducc_plan.rs`,
-encoded as OpenCL), and the discriminator runs a device port of the UCRT `atan2`.
-The output is therefore byte-identical to the CPU kernel and to Python 7.4.0 —
-verified on the full 168,566-field sideA disc, all three bit-compared outputs. A
-block whose `atan2` operand falls outside the port's covered class is recomputed
-by the CPU kernel, so a declined operand cannot change a byte.
-`LD_GPU_CHECK=1` runs the CPU kernel alongside and logs only the blocks that are
-not bit-identical, as `n/ulp` per channel. A device failure falls back to the CPU
-for that batch.
-
-`--gpu-fast` is the quicker, differently-rounded path: a radix-8 Stockham FFT
-instead of ducc's pass tree, and the device's `atan2` instead of the UCRT port,
-so the f64 values differ in their last bits. On a 50,722-field NTSC disc
-(24.3 GB `.tbc`) that comes to **1 byte** — one pixel, 1 LSB, at field 4326 —
-with `.pcm`, `.efm`, `.tbc.json` and every `.tbc.db` table identical. The two
-kernels disagree on ~1 sample per 10⁸–10⁹ by exactly 1 ulp of f32 (20 `demod`,
-31 `demod_raw`, 19 `demod_05`, 680 `demod_burst` in 13,000 fields), and the
-16-tap downscale absorbs all but ~1 in 80 of those.
-
-### GPU speeds
-
-Measured on a Ryzen 7 5800X3D with an AMD Radeon RX 9070 XT, 400-frame
-NTSC `.ldf` window (`-s 1000 -l 400`, 800 fields), two interleaved runs each:
-
-| mode | FPS | against CPU |
-| --- | --- | --- |
-| CPU, default threads (10 demod) | 46.2 | — |
-| `--gpu` (bit-exact) | 61.7 | +33% |
-| `--gpu-fast` | 63.4 | +37% |
-| CPU, `-t 1` | 10.1 | — |
-| `--gpu -t 1` | 48.0 | +4.8x |
-
-The full 168,566-field sideA `.ddd.flac` disc reads the same way: 1,816 s on the
-CPU (46.4 FPS), 1,390 s with `--gpu` (60.6) and 1,320 s with `--gpu-fast`
-(63.9). The gain grows as the CPU is thread-starved, because the whole
-demodulator leaves the pool — a single-threaded decode is nearly five times
-quicker on the device, and `--gpu -t 1` still beats a ten-thread CPU run.
-`--gpu-fast` is only ~3–5% above the bit-exact mode. Both GPU modes need an
-OpenCL device with `fp64`; `--gpu-precision single` applies to `--gpu-fast`
-only and helps consumer cards with little f64 throughput.
+Unsupported 8.0 flags (`--AC3`, `--rf_echo_cancel`, `--rf_echo`, `--RF_TBC`,
+`--write-test-ldf`, `--V4300D_coherent_subtract`, `--V4300D_notch_filter`/`-V`,
+`--audio_carrier_cancel`, `--vits_white_level`, `--verboseVITS`) exit
+with a clear message. `-p` with `-n`/`-j` prints `ERROR: Can only be PAL or
+NTSC` and exits with status 1. `-p --AC3` prints `ERROR: AC3 audio decoding is
+only supported for NTSC` and exits with status 1.
 
 ## Input formats
 
@@ -173,65 +153,75 @@ required for stdin (`INFILE` = `-`).
 | --- | --- |
 | `.s16` | Raw signed 16-bit little-endian samples. |
 | `.r16`, `.u16` | Raw unsigned 16-bit samples. |
-| `.r8`, `.u8` | Raw unsigned 8-bit samples, kept raw (0..255 — the reference's `uint8` view). |
+| `.r8`, `.u8` | Raw unsigned 8-bit samples, kept raw (0..255, reference `uint8` view). |
 | `.s8` | Signed 8-bit, scaled by 256 (`int8 * 256`). |
 | `.rf` | Raw 32-bit float samples. |
 | `.lds` | Packed 10-bit DdD format (4 samples in 5 bytes). |
 | `.r30` | Packed 10-bit legacy format (3 samples in 4 bytes). |
-| `.ldf` | FLAC capture. The container is sniffed like PyAV does: Ogg-wrapped FLAC is decoded by the same `ffmpeg` s16le subprocess as `.flac` (~2.7x claxon's throughput); `LD_NO_FFMPEG=1` falls back to in-process claxon. Seeks restart the child and discard the exact sample count (never `ffmpeg -ss`, matching Python's seek semantics). Bare FLAC is handled like `.flac`; trailing tags or a stray header before the magic are tolerated. |
-| `.flac`, `.ddd.flac` | Raw (non-Ogg) FLAC capture, decoded by an `ffmpeg` subprocess; `LD_NO_FFMPEG=1` falls back to the in-process decoder. |
+| `.ldf` | FLAC capture (Ogg-wrapped FLAC decoded via `ffmpeg`; `LD_NO_FFMPEG=1` uses claxon). |
+| `.flac`, `.ddd.flac` | Raw FLAC capture decoded by an `ffmpeg` subprocess (or claxon with `LD_NO_FFMPEG=1`). |
 
 ## Output files
 
 | File | Contents |
 | --- | --- |
+CVBS mode (default):
+
+| File | Contents |
+| --- | --- |
+| `<out>.cvbs` | 4fsc composite frames: `CVBS_U16_4FSC` (`uint16`, 10-bit value << 6) for NTSC, `CVBS_U10_4FSC` (`int16`, 10-bit with headroom) for PAL. |
+| `<out>.meta` | CVBS SQLite core metadata (`user_version = 11`, `cvbs_file` + `audio_channel_pair`): row-identical to 8.0, page layout differs. |
+| `<out>_audio_0.wav` | 48 kHz 24-bit stereo PCM, trimmed/zero-padded to the normative per-frame sample count (omitted when audio is disabled). |
+| `<out>.efm` | Frame-indexed confidence-packed EFM bytes (omitted with `--noEFM`). |
+| `<out>.efm.meta` | EFM extension index (`user_version = 1`), when `.efm` is written. |
+| `<out>.dropouts.meta` | Dropout runs (`user_version = 5`), when dropouts exist. |
+| `<out>.prefm` | Raw pre-TBC EFM waveform (`int16`), only with `--preEFM`. |
+| `<out>.log` | Console log mirror. |
+
+TBC mode (`--tbc`):
+
+| File | Contents |
+| --- | --- |
 | `<out>.tbc` | Decoded luma field data (`uint16`, TBC'ed). |
-| `<out>.tbc.json` | Field metadata: VITS, dropout lists, `fileLoc`s, audio/EFM parameters. Written with CRLF and the reference's exact key order. |
-| `<out>.pcm` | Analog audio, 4 channels of signed 16-bit. |
-| `<out>.efm` | EFM (digital audio) samples; `efmTValues` land in the JSON. |
-| `<out>.tbc.db` | SQLite copy of the field metadata. Row-identical to Python's, **not** byte-identical: WAL mode and a different SQLite build change the page layout on purpose. |
-| `<out>.log` | Everything the run printed, including per-field timings when asked. |
+| `<out>.pcm` | Analog audio, 4 channels of signed 16-bit (omitted when audio is disabled, rate is 0, or streaming to stdout). |
+| `<out>.efm` | EFM T-values (or confidence-packed bytes with `--efm_conf on`). |
+| `<out>.prefm` | Raw pre-TBC EFM waveform (`int16`), only with `--preEFM`. |
+| `<out>.tbc.db` | SQLite field/capture metadata: row-identical to 8.0, page layout differs. |
+| `<out>.log` | Console log mirror. |
+
+8.0 does not produce `.tbc.json`.
 
 ## Verifying parity
 
-The end-to-end gate is a **full-disc** decode: a hash comparison of all four
-decodable artifacts (`.tbc`/`.pcm`/`.efm`/`.tbc.json`) against the Python
-reference outputs for the same input. Only a full run crosses the long-run state
-(AGC/MTF calibration, whiteloc/redo decisions, EFM PLL locking, reader seeking) —
-a window cannot prove those. Everything else is proven with a windowed A/B —
-1,000 frames, or a targeted window at the affected fields — run **interleaved**
-(old and new binaries alternately) and compared pair by pair. `.tbc.db` is
-compared row-by-row, never hashed.
-
-- A from-0 `-l` run is a byte-exact prefix of the Python full-run artifacts; a
-  `-s` (windowed) run is not. Compare windowed against windowed only — AGC
-  calibration state carries differently into a window, in both implementations.
-- `.ddd.flac` comparisons always start at `-s 300`: the capture's lead-in has no
-  signal, and that is the established A/B start.
-- Deep `-s` seeks into `.ddd.flac`/`.ldf` are slow by design: no seektable, so
-  the reader decodes from the start and discards, exactly like Python.
+Compare `.tbc`, `.pcm`, `.efm`, `.cvbs`, `_audio_0.wav` (and `.prefm`)
+byte-for-byte with the Python 8.0 outputs for the same invocation, and compare
+`.tbc.db` / CVBS `.meta` sidecars row-by-row (for example with a table-aware
+comparator; raw SQLite files differ in page layout). Run
+both implementations with the same flags, `-s`, `-l` and `-t`; a windowed
+(`-s` non-zero) run has different calibration history from a from-zero run in
+both implementations.
 
 ## Environment variables
 
-All `LD_*` switches are diagnostic hooks; with the environment clean, the decoder
-is in its reference configuration.
+All `LD_*` switches are diagnostic hooks; with the environment clean, the
+decoder runs in reference configuration.
 
 | Variable | Effect |
 | --- | --- |
-| `LD_FFT_ENGINE=sse2\|avx2fma\|avx2` | Pick one of the three ducc0 builds linked into the binary. **`sse2` is the default and the only parity-safe choice**: the AVX2 engines evaluate a different, differently-rounded sequence and are not bit-exact, so they are for experiments only. The engine in use is logged at startup. |
-| `LD_NO_FFMPEG=1` | Decode `.flac` and Ogg `.ldf` with claxon instead of `ffmpeg`. Bit-identical but slower (the demod pool starves on claxon's throughput), so `ffmpeg` stays the default. |
-| `LD_PF_POOL=n`, `LD_SIDE_POOL=n`, `LD_TAIL_THREADS=n` | Override the three pool sizes: prefetch demod, side work (dropout/audio), and the global pool that runs the serial tail. All three optima are measured and closed — `LD_TAIL_THREADS` exists as the instrument for re-sweeping the split (e.g. after a change like `--gpu` that moves work off the pool), not as a tuning knob: the tail floors at ~7.7 ms with 8 threads while the default 2 already yields the best FPS. |
-| `LD_START_SAMPLE=n` | Start at an absolute sample instead of a frame. |
-| `LD_NO_ASYNC_PREFETCH=1`, `LD_NO_DOD_PRE=1` | Disable the async demod prefetch and the dropout pre-pass. |
-| `LD_PLLSPEC=1` | Print the EFM-PLL speculation commit/fallback counters. |
-| `LD_TIMING=1` | Per-field phase timings plus the prefetch-health fields `pfspan`/`pfwork`/`mtfpow`/`mtfmiss`. |
-| `LD_PROCTIME=1`, `LD_DEMODTIME=1`, `LD_SUBTIME=1` | Coarser stage and sub-stage timings. |
-| `LD_TRACE_MTF=1`, `LD_TRACE_AGC=1`, `LD_TRACE_KEEP=1`, `LD_TRACE_SEEK=1` | Text traces of the calibration and reader decisions. |
-| `LD_DUMP_*` | Binary dumps of intermediate stages (mostly with a `_RL` readloc filter). Targeted debugging only — they make runs crawl and fill disks. |
-
-Anything reading an environment variable inside a per-line or per-sample loop
-must go through `envflag::CachedVar`/`CachedFlag`: uncached lookups take a
-process-global lock and cost 1.15 ms of wall time per field before caching.
+| `LDDECODE_TBC_EFM=1` | Equivalent to `--tbc_efm`. |
+| `LDDECODE_EFM_EMITCONF=1\|0` | Override `--efm_conf` confidence packing. |
+| `LDDECODE_EFM_TIMING_EQTAPS=n` | Override the timing demodulator equaliser tap count. |
+| `LDDECODE_EFM_TIMING_FN`, `_ZETA`, `_TED`, `_ACQBOOST` | Timing-loop constants. |
+| `LDDECODE_EFM_RESTORE_SYNC=0` | Leave missed sync runs as read. |
+| `LDDECODE_EFM_GEARSHIFT=0` | Disable PLL fast-reacquire gearshift (`--efm_demod pll`). |
+| `LDDECODE_EFM_PHASEGAIN_ACQ`, `_FREQSTEPMUL`, `_LOCKERRFRAC`, `_LOCKTHRESH` | PLL acquisition overrides. |
+| `LD_FFT_ENGINE=sse2\|avx2fma\|avx2` | ducc0 build selection. `sse2` is the default and only parity-safe choice. |
+| `LD_NO_FFMPEG=1` | Decode FLAC/`.ldf` with the in-process claxon decoder. |
+| `LD_PF_POOL`, `LD_SIDE_POOL`, `LD_TAIL_THREADS` | Override internal pool sizes. |
+| `LD_START_SAMPLE=n` | Diagnostic absolute sample start (used with `-s` non-zero). |
+| `LD_NO_ASYNC_PREFETCH=1`, `LD_NO_DOD_PRE=1` | Disable async demod prefetch / dropout pre-pass. |
+| `LD_TIMING=1`, `LD_TRACE_MTF=1`, `LD_TRACE_KEEP=1`, etc. | Diagnostic timing and trace output. |
+| `LD_DUMP_PREFM=<path>` | Diagnostic pre-EFM dump (the CLI flag `--preEFM` is preferred). |
 
 ## Tests and CI
 
@@ -239,162 +229,60 @@ process-global lock and cost 1.15 ms of wall time per field before caching.
 cargo test -p ld-decode --release
 ```
 
-The suite is mostly hermetic fidelity tests: the vendored FFT against stored
-scipy 1.18.0 spectra (1024 and 32768, the size the pipeline transforms), numpy's
-pairwise summation and `std`, the `butter`/`firwin`/`filtfft`/emphasis filters,
-the sinc LUT, the batched inverse FFT against the scalar form it replaced, and
-the EFM PLL against the reference's own T-value stream. The goldens are **one
-committed set for both platforms** (the Windows scipy values are the target), so
-the suite needs no Python and runs unchanged on Windows and Linux. Expect
-**64 passed, 6 ignored, 0 failures**:
-
-- `pll_matches_stock_field_stream` replays the reference PLL's input from a
-  committed synthetic fixture (`tests/data/pll_seg*`, generated by
-  `scripts/gen_pll_goldens.py`), so it needs no capture, no Python and no
-  `LD_PLL_DIR`. Set `LD_PLL_DIR` to an `LD_DUMP_PLL` dump directory to replay a
-  real capture instead.
-- The three `#[ignore]`d probes (`probe_block`, `kernel_shape_speed_census`,
-  `construction_fingerprint_probe`) read dumps that are not in the repo or take
-  minutes; run them with `cargo test -- --ignored` where their inputs exist.
-
-CI (`.github/workflows/ci.yml`) runs the same job on Windows and Linux: release
-build, tests in both profiles, and the shared `smoke.sh` — a zero-signal decode
-that must exit cleanly and write `.tbc`/`.pcm`/`.efm`/`.tbc.db`/`.log` (and **no**
-`.tbc.json`), plus the `.ldf` sniffing, pipe-to-stdout and argument-parsing
-paths. `release.yml` is the only artifact recipe: `build-decode` runs on every
-dispatch (versioned Windows `.zip`, Linux `.tar.gz`), and publishing is gated on
-a `v*` tag. Linux artifacts build on `ubuntu-22.04` for a glibc 2.35 floor.
+The library tests are hermetic: vendored FFT against stored scipy spectra, numpy
+pairwise summation and `std`, filter construction, sinc LUT, EFM PLL/timing
+goldens, and end-to-end construction fingerprints. Some `#[ignore]`d probes read
+external dumps and are run only where those inputs exist.
 
 ## Platform support
 
-Windows x86-64 and Linux x86-64 are both supported and both parity-locked to the
-same hashes. The parity-critical pieces are platform-independent or bit-exact
-ports of the reference's math library:
+Windows x86-64 and Linux x86-64 are supported. The parity-critical pieces are
+platform-independent or bit-exact ports of the reference math library:
 
-- **The FFT is the vendored ducc0 at a fixed SIMD width** (128-bit SSE2,
-  single-threaded — the configuration scipy 1.18.0's wheel uses). `build.rs`
-  compiles it with clang-cl on Windows and clang++/g++ on Linux; ducc0 selects
-  its width from compiler macros, not the OS, so the same kernels and rounding
-  come out. The `engine_simd_widths` test asserts the compiled lane widths.
-- **AVX2 builds are linked in but never used.** They are runtime-selectable via
-  `LD_FFT_ENGINE`, but their 4-lane kernels evaluate a differently-rounded
-  sequence — not bit-exact — so `sse2` stays the default for parity, despite the
-  AVX2 engines measuring somewhat faster. (An earlier "all engines are
-  identical" reading was an artifact of shared linker symbols; each engine has
-  had its own entry symbols since 2026-09-22.)
-- **The reference's libm calls are the parity target, and every one on the
-  decode path is a bit-exact UCRT port** (`optimized/ucrt_math.rs`,
-  `ucrt_atan2.rs`, `ucrt_exp_log.rs`, `ucrt_pow.rs`): `sin`/`cos`, `atan2`,
-  `exp`/`log`/`log1p`, `cpow` and real-base `pow`. UCRT and glibc disagree by
-  1-2 ulp (and `cpow`'s algorithm is genuinely different), and those values are
-  baked into every FFT twiddle and filter, so Linux must not call glibc there.
-  The ports are validated against the real UCRT over millions of arguments with
-  0 mismatches, and they are authoritative on **both** platforms (not just
-  Linux) so a Windows build does not depend on the host's `ucrtbase.dll`
-  revision. A few construction-path sites (`tan`, `powf`/`log10`/`atan` in
-  `buttord`, `hypot`) are still platform calls; they are measured identical and
-  pinned by `construction_is_platform_independent`, which hashes the whole
-  constructed filter bank on both platforms.
-- **The Rust code is `target-cpu=x86-64-v3` on x86-64 only** (scoped in
-  `.cargo/config.toml`). A `x86-64-v2` build is slower, so v3 stays.
-
-One field is expected to differ between platforms: the `osInfo` string in
-`.tbc.json`, which mirrors Python's `platform.system():release():version()`.
-Everything else is common, and has therefore been verified at length: windowed
-runs on all four input paths are byte-identical across platforms, and the
-complete 168,800-field Linux/WSL2 s16 decode reproduces the Python reference
-byte-for-byte on `.tbc`/`.pcm`/`.efm`.
-
-Building on other architectures (aarch64, macOS) is untested: it compiles
-best-effort, but the parity claim does not extend there — the reference wheels
-use NEON/AVX2 kernels, a different rounding.
+- Vendored ducc0 FFT at fixed 128-bit SSE2, single-threaded (scipy's
+  configuration). AVX2 engines are linked for experiments via `LD_FFT_ENGINE`
+  and are not bit-exact.
+- UCRT math ports for `sin`/`cos`, `atan2`, `exp`/`log`/`log1p`, `cpow` and
+  real-base `pow` are authoritative on both platforms, so output does not depend
+  on the host C runtime revision.
+- Rust code builds with `target-cpu=x86-64-v3` on x86-64 only.
 
 ## Why the code looks strange
 
-Every numeric path replicates what a specific bundled library version computes —
+Every numeric path replicates what the reference's bundled libraries compute,
 not what is mathematically equivalent. Do not "clean these up" without
-measuring; each one is there because the alternative changed output bytes.
-
-- FFTs go through the vendored ducc0, never `rustfft`.
-- Complex multiply uses numpy's FMA kernel and Smith's division-by-reciprocal;
-  complex `pow` goes through the UCRT port.
-- The Hilbert-unwrap path uses numba's plain four-product multiply, not numpy's
-  FMA version — both are correct and they round differently.
-- `bw_ratios` summation is numpy's pairwise summation bit-for-bit.
-- Sync thresholds and zero-crossings are `f32` where NEP 50 dtype promotion makes
-  the Python side `float32`.
-- The sinc scaler uses `f32` per-tap products with an `f64` accumulator.
-- `uint16` wrap-around in IRE conversion is load-bearing; it rejects a field a
-  straight `f64` implementation would accept.
-- The state machine follows Python's, including the one-field MTF lag, the
-  prefetch/window bookkeeping, unconditional reuse of demodulated blocks, and
-  Python-truthy-tested redo targets.
-- The EFM PLL's T-values are computed speculatively on a helper thread; a
-  per-spawn token and a PLL-generation counter make a stale result unusable, so
-  long-run output cannot differ.
-- The MTF power spectrum is computed with a `par_iter` even though the memo
-  lookup is serial: a miss costs ~3 ms of `cpow` on the prefetch batch's
-  critical path with the demod pool idle.
-
-## Things that look like bugs but are not
-
-- Windowed (`-s`) and from-0 decodes of the same field differ; Python does the
-  same.
-- `.flac` JSON `fileLoc`s are internally inconsistent with the delivered content
-  because PyAV seek under-delivers; the port replicates the content positions.
-- `scripts/gen_test_signal.py` generates a synthetic signal that does not
-  decode; Python fails on it identically. Dev tool, not a parity bug.
-- On one disc band the reference's own `uint16` arithmetic rejects a field the
-  maths says should pass, and the port reproduces that.
-- A decode that handles no fields writes no `.tbc.json` at all (Python 7.4.0's
-  dumper drops its `None` snapshot; 7.3.0 left a truncated temp file).
+measuring; each one is there because the alternative changed output bytes:
+numpy FMA complex multiply with Smith division, numba's plain four-product
+Hilbert unwrap, numpy pairwise summation, `f32` NEP 50 sync thresholds, `f32`
+per-tap products in the sinc scaler, `uint16` wrap-around in IRE conversion,
+Python's state machine including the one-field MTF lag and Python-truthy redo
+targets, and the EFM PLL/timing arithmetic.
 
 ## Repository layout
 
 ```
 crates/ld-decode/       decoder library
-  spec.rs               decode spec and every FFT filter
+  spec.rs               decode spec and FFT filters
   ffi_ducc.rs           FFI to the vendored ducc0 (three engine builds)
   envflag.rs            cached env lookups for hot paths
   optimized/            sinc scaler, sosfiltfilt, fitpack deBoor, UCRT math ports
-  decode/               demod block, field pipeline, VITS, dropouts, EFM PLL, audio
+  decode/               demod block, field pipeline, VITS, dropouts, EFM, audio, calibration, CVBS writer
 crates/ld-decode-cli/   the `ld-decode` binary
-  main.rs               argument parsing and the window/refill loop
-  reader.rs             all input formats and seek behaviour
-  writer.rs, db.rs      .tbc/.tbc.json and .tbc.db writers
+  main.rs               argument parsing and window/refill loop
+  reader.rs             input formats and seek behavior
+  writer.rs, db.rs      `.tbc`/`.pcm`/`.efm`/`.prefm`, CVBS sidecars and `.tbc.db` writers
   async_writer.rs       background writer thread
   async_db.rs           background `.tbc.db` thread
-  prefetch.rs           window/refill loop
+  prefetch.rs           prefetch/window helpers
 vendor/ducc0/           vendored FFT library, built by build.rs
-vendor/ducc_ffi.cc      the C shim (compiled once per engine)
+vendor/ducc_ffi.cc      C shim (compiled once per engine)
 scripts/                Python reference generators and dev tools
 ```
 
-`build.rs` compiles ducc0 three times (128-bit baseline, AVX2, AVX2 with FP
-contraction off). Only the baseline is used by default — see
-[Platform support](#platform-support). `LD_SKIP_VENDOR_FFT=1` skips that build
-for a `cargo check` on a host without a C++ toolchain (check-only: no link).
-
-## Performance work
-
-Speed is the point of the port, so the measurement discipline is part of the
-design. The pipeline is **CPU-saturated, not latency-bound**: ~97% of the
-physical cores are busy, ~84% of that CPU is the demodulation kernel (mostly
-ducc FFT). Two rules follow: deleting CPU anywhere pays (it frees cores for the
-demod pool), and moving work between pools does not — a driver-side saving just
-becomes pool wait. The reader can also starve the pool on compressed inputs
-without showing up in decode CPU, which is why `.ldf` now uses the ffmpeg
-subprocess.
-
-Before proposing an optimization, check whether it is already recorded as a dead
-end: finer demod task granularity (neutral, then 1.7% slower), cross-block
-batching of the real transforms (1.9–2.0x isolated, 37.6 to 26.9 FPS in situ),
-`/O3` on the ducc shim (neutral), a wider tail pool (flat), and the AVX2 engines
-(faster isolated, not parity-safe). The common failure mode is an **isolated**
-microbenchmark that reverses in situ, so a gain is only real once it is measured
-interleaved on the real pipeline. Details in `AGENTS.md` and `work/bench_log.md`.
+`build.rs` compiles ducc0 three times (baseline, AVX2, AVX2 without FP
+contraction). Only the baseline is used by default. `LD_SKIP_VENDOR_FFT=1` skips
+that build for a check-only build on a host without a C++ toolchain.
 
 ## License
 
-GPL-3.0-or-later, matching the ld-decode original it is ported from. The license
-is declared in `Cargo.toml`; a `LICENSE` file still has to be added.
+GPL-3.0-or-later, matching the ld-decode original it is ported from.

@@ -1,11 +1,11 @@
 //! Dedicated writer thread: `DecodeWriter` is fully self-contained state
-//! (buffered output files, in-memory JSON entries, FPS counters), so per-field
-//! writes can run on their own thread and overlap the decode's serial tail.
-//! Commands are consumed strictly in FIFO order, so every byte written to the
-//! output files (and the JSON close-time rewrite) is identical to the inline
-//! call sequence. Bounded channel: the writer applies back-pressure instead of
-//! growing memory unboundedly; the JSON close needs the final metadata, so
-//! `close` carries it and `finish` reports errors that happened on the thread.
+//! (buffered output files, FPS counters), so per-field writes can run on their
+//! own thread and overlap the decode's serial tail. Commands are consumed
+//! strictly in FIFO order, so every byte written to the output files is
+//! identical to the inline call sequence. Bounded channel: the writer applies
+//! back-pressure instead of growing memory unboundedly; the close needs the
+//! final metadata, so `close` carries it and `finish` reports errors that
+//! happened on the thread.
 
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -13,13 +13,14 @@ use std::thread::JoinHandle;
 
 use anyhow::Result;
 
-use ld_decode::DecoderMetadata;
+use ld_decode::{DecoderMetadata, SpeculationRow};
 
 use crate::writer::DecodeWriter;
 
 enum Cmd {
     Write(Box<ld_decode::WriteableField>, Option<DecoderMetadata>),
-    Close(Option<DecoderMetadata>),
+    Speculation(Vec<SpeculationRow>),
+    Close(Option<DecoderMetadata>, Vec<i8>, Option<String>),
 }
 
 pub struct AsyncDecodeWriter {
@@ -56,9 +57,12 @@ impl AsyncDecodeWriter {
                                 break;
                             }
                         }
-                        Cmd::Close(metadata) => {
-                            // Closing command: flush + json rewrite, then stop.
-                            if let Err(e) = writer.close(metadata) {
+                        Cmd::Speculation(rows) => {
+                            writer.write_speculation(&rows);
+                        }
+                        Cmd::Close(metadata, efm_tail, capture_notes) => {
+                            // Closing command: flush and finish the database, then stop.
+                            if let Err(e) = writer.close(metadata, &efm_tail, capture_notes) {
                                 tracing::error!("writer close: {e:#}");
                             }
                             break;
@@ -74,22 +78,15 @@ impl AsyncDecodeWriter {
         }
     }
 
-    #[inline]
-    pub fn write_writeable(
-        &self,
-        field: ld_decode::WriteableField,
-        metadata: Option<&DecoderMetadata>,
-    ) -> Result<()> {
-        // The metadata snapshot is small; clone it so each queued field keeps
-        // exactly the value the inline path would have used.
-        let owned = self
+    /// Send one command; prefer the writer's own error (broken pipe, disk
+    /// full) over the channel disconnect it caused.
+    fn send(&self, cmd: Cmd) -> Result<()> {
+        let sent = self
             .tx
             .as_ref()
             .expect("writer thread already joined")
-            .send(Cmd::Write(Box::new(field), metadata.cloned()));
-        if let Err(e) = owned {
-            // Prefer the writer's own error (broken pipe, disk full) over the
-            // channel disconnect it caused.
+            .send(cmd);
+        if let Err(e) = sent {
             if let Some(msg) = self.err.lock().unwrap().clone() {
                 anyhow::bail!("writer: {msg}");
             }
@@ -98,10 +95,36 @@ impl AsyncDecodeWriter {
         Ok(())
     }
 
-    /// Queue the close (flush + JSON rewrite) and wait for the thread.
-    pub fn close(&mut self, metadata: Option<DecoderMetadata>) -> Result<()> {
+    /// Queue `speculation_log` rows; FIFO ahead of the fields decoded after
+    /// they were logged, like the reference's output lane.
+    #[inline]
+    pub fn write_speculation(&self, rows: Vec<SpeculationRow>) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.send(Cmd::Speculation(rows))
+    }
+
+    #[inline]
+    pub fn write_writeable(
+        &self,
+        field: ld_decode::WriteableField,
+        metadata: Option<&DecoderMetadata>,
+    ) -> Result<()> {
+        // The metadata snapshot is small; clone it so each queued field keeps
+        // exactly the value the inline path would have used.
+        self.send(Cmd::Write(Box::new(field), metadata.cloned()))
+    }
+
+    /// Queue the close (flush outputs and database) and wait for the thread.
+    pub fn close(
+        &mut self,
+        metadata: Option<DecoderMetadata>,
+        efm_tail: Vec<i8>,
+        capture_notes: Option<String>,
+    ) -> Result<()> {
         if let Some(tx) = self.tx.take() {
-            if let Err(e) = tx.send(Cmd::Close(metadata)) {
+            if let Err(e) = tx.send(Cmd::Close(metadata, efm_tail, capture_notes)) {
                 // The thread stopped on its own (a write error leaves the
                 // loop): surface that error, not the channel disconnect.
                 if let Some(msg) = self.err.lock().unwrap().clone() {

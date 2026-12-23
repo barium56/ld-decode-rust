@@ -1,9 +1,8 @@
-//! Optional `.log` file mirroring the terminal output.
+//! Optional `.log` file.
 //!
-//! `install` opens (truncating) `<outname>.log`; every `tracing` line and
-//! every `teeprintln!` is then written both to the terminal and to that file,
-//! so the `.log` always contains the full console output of the run (matching
-//! the reference `ld-decode`'s `<outname>.log`).
+//! `install` opens (truncating) `<outname>.log`; the CLI routes INFO+ to the
+//! terminal and DEBUG+ to the file, matching the reference `ld-decode`'s
+//! `<outname>.log`.
 
 use std::fs::File;
 use std::io::{self, Write};

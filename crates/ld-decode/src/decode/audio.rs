@@ -9,28 +9,6 @@ use crate::spec::DecoderSpec;
 use rayon::prelude::*;
 use rustfft::num_complex::Complex64;
 
-/// Port of `findpeaks(array, low)` from utils.py (faithful, including its
-/// quirks): values below `low` are zeroed, then the returned indices are
-/// `loc - 1` for every `loc` where `array[loc] > array[-1]` (the last
-/// element) and `array[loc + 1] > array[loc]`. `loc - 1` can be -1; callers
-/// clamp like the Python `max(0, ...)` slices.
-fn findpeaks(array: &[f32], low: f32) -> Vec<i64> {
-    let mut array2 = array.to_vec();
-    for v in &mut array2 {
-        if *v < low {
-            *v = 0.0;
-        }
-    }
-    let last = *array2.last().unwrap_or(&0.0);
-    let mut peaks = Vec::new();
-    for loc in 0..array2.len().saturating_sub(1) {
-        if array2[loc] > last && array2[loc + 1] > array2[loc] {
-            peaks.push(loc as i64 - 1);
-        }
-    }
-    peaks
-}
-
 /// Port of `RFDecode.runfilter_audio_phase2`: one overlap-save window of the
 /// stage-2 filter for both channels. `start` may be negative (Python's
 /// negative-index slicing semantics: `frame[start : start + blocklen]`).
@@ -47,10 +25,7 @@ fn runfilter_audio_phase2(
     let blocklen = spec.blocklen;
     let centers = [spec.audio_lfreq, spec.audio_rfreq];
 
-    // Serial prologue: slice + center-subtract both channels, then derive the
-    // clip indices from channel 0 (whose raw is untouched by the replacement
-    // before `findpeaks` runs, so splitting the old channel loop here keeps
-    // every per-sample operation identical to the sequential port).
+    // Slice + center-subtract both channels in float32 (numpy in-place).
     let mut raws: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
     for ch in 0..2 {
         let len = frame_audio[ch].len() as i64;
@@ -75,23 +50,36 @@ fn runfilter_audio_phase2(
         }
         raws[ch] = raw;
     }
-    let clips = findpeaks(&raws[0], 500000.0);
 
-    // The channels are independent once the clip indices exist, so run their
+    // 8.0 clip/dropout mask: raw left > 500 kHz deviation, widened by 8
+    // samples each side with `np.convolve(mask, ones(17), mode="same") > 0`
+    // (i.e. any flagged sample within +-8), applied to BOTH channels.
+    let left = &raws[0];
+    let mut clipmask = vec![false; left.len()];
+    let any_clip = left.iter().any(|&v| v > 500000.0);
+    if any_clip {
+        const R: usize = 8;
+        for (i, m) in clipmask.iter_mut().enumerate() {
+            let lo = i.saturating_sub(R);
+            let hi = (i + R + 1).min(left.len());
+            *m = left[lo..hi].iter().any(|&v| v > 500000.0);
+        }
+        for ch in 0..2 {
+            for (v, &m) in raws[ch].iter_mut().zip(&clipmask) {
+                if m {
+                    *v = 0.0;
+                }
+            }
+        }
+    }
+
+    // The channels are independent once the clip mask exists, so run their
     // FFT-dominated tails in parallel (each output element is computed by the
     // exact same code path — bit-identical f64 results).
     let channels: Vec<Vec<f64>> = (0..2)
         .into_par_iter()
         .map(|ch| {
-            let mut raw = raws[ch].clone();
-            for &l in &clips {
-                let replacelen = 8i64;
-                let lo = (l - replacelen).max(0) as usize;
-                let hi = ((l + replacelen) as usize).min(raw.len());
-                for v in &mut raw[lo..hi] {
-                    *v = 0.0;
-                }
-            }
+            let raw = raws[ch].clone();
 
         // `scipy.fft.fft` keeps the precision of its input, so WHICH branch
         // core.py's `runfilter_audio_phase2` takes decides the transform:
@@ -162,7 +150,6 @@ fn runfilter_audio_phase2(
 pub(crate) fn audio_phase2(spec: &DecoderSpec, field_audio: &[Vec<f32>; 2]) -> ([Vec<f64>; 2], bool) {
     let blocklen = spec.blocklen;
     let len = field_audio[0].len();
-
     // Copy the first block in its entirety, to keep audio and video samples aligned.
     let tmp = runfilter_audio_phase2(spec, field_audio, 0);
     if tmp[0].len() >= len {
@@ -278,13 +265,14 @@ fn downscale_audio_compute_locs_and_swow(
 
 /// Port of `dsa_rescale_and_clip`. numba runs this on a float64 value and
 /// `np.round` rounds half-to-even, so match both.
-fn dsa_rescale_and_clip(infloat: f64) -> i16 {
-    let value = (infloat * 32767.0 / 371081.0).round_ties_even() as i32;
-    value.clamp(-32766, 32766) as i16
+fn dsa_rescale_and_clip(infloat: f64, fullscale: f64) -> i32 {
+    let value = (infloat * fullscale / 371081.0).round_ties_even() as i64;
+    let lim = fullscale as i64 - 1;
+    value.clamp(-lim, lim) as i32
 }
 
 /// Port of `_downscale_audio_to_output`: decimate the stage-2 audio to
-/// interleaved int16 at the output rate.
+/// interleaved int16/int32 (16 or 24-bit) at the output rate.
 fn downscale_audio_to_output(
     locs: &[f64],
     swow: &[f64],
@@ -293,14 +281,15 @@ fn downscale_audio_to_output(
     audio_lfreq: f64,
     audio_rfreq: f64,
     source_f32: bool,
-) -> (Vec<i16>, bool) {
-    let mut output = vec![0i16; 2 * locs.len().saturating_sub(1)];
+    fullscale: f64,
+) -> (Vec<i32>, bool) {
+    let mut output = vec![0i32; 2 * locs.len().saturating_sub(1)];
     let mut failed = false;
 
     for i in 0..locs.len().saturating_sub(1) {
         let start = locs[i] as usize;
         let end = locs[i + 1] as usize;
-        if end > start && end < audio_left.len() {
+        if end > start && end <= audio_left.len() {
             // numba's `np.mean` sums **in the array's dtype** and divides in
             // that dtype too: a serial f32 accumulation for the f32 array
             // `audio_phase2`'s slow path produces, a serial f64 one otherwise.
@@ -323,8 +312,8 @@ fn downscale_audio_to_output(
             let output_left = mean(start, end, audio_left) * swow[i] - audio_lfreq;
             let output_right = mean(start, end, audio_right) * swow[i] - audio_rfreq;
             // Flipping audio here to line up with ralf/he010 digital sample.
-            output[i * 2] = -dsa_rescale_and_clip(output_left);
-            output[i * 2 + 1] = -dsa_rescale_and_clip(output_right);
+            output[i * 2] = -dsa_rescale_and_clip(output_left, fullscale);
+            output[i * 2 + 1] = -dsa_rescale_and_clip(output_right, fullscale);
         } else {
             failed = true;
         }
@@ -341,9 +330,11 @@ pub(crate) fn downscale_audio(
     linecount: usize,
     timeoffset: f64,
     freq: f64,
-    startloc: u64,
+    _startloc: u64,
     source_f32: bool,
-) -> (Vec<i16>, f64) {
+    bits: u32,
+) -> (Vec<i32>, f64) {
+    let fullscale = ((1u64 << (bits - 1)) - 1) as f64;
     let (locs, swow, arange, frametime) = downscale_audio_compute_locs_and_swow(
         lineinfo,
         spec.sys_line_period,
@@ -353,21 +344,6 @@ pub(crate) fn downscale_audio(
         freq,
         spec.filters.audio_fdiv,
     );
-    if let Some(p) = std::env::var_os("LD_DUMP_AUDIO") {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-            let _ = writeln!(f, "# startloc={} linecount={} timeoffset={:.17} freq={} len={} {}", startloc, linecount, timeoffset, freq, audio[0].len(), audio[1].len());
-            let n = 4000.min(audio[0].len());
-            for i in 0..n {
-                let _ = writeln!(f, "a {} {}", audio[0][i], audio[1][i]);
-            }
-            let n2 = 4000.min(locs.len());
-            for i in 0..n2 {
-                let _ = writeln!(f, "l {:.17} {:.17}", locs[i], swow[i]);
-            }
-        }
-    }
-
     let (output16, failed) = downscale_audio_to_output(
         &locs,
         &swow,
@@ -376,6 +352,7 @@ pub(crate) fn downscale_audio(
         spec.audio_lfreq,
         spec.audio_rfreq,
         source_f32,
+        fullscale,
     );
     if failed {
         tracing::warn!("Analog audio processing error, muting samples");

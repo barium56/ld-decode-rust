@@ -3,7 +3,6 @@
 //! computation and refinement, colour-burst phase tracking, and the final
 //! wow-compensated downscale to the TBC picture.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -13,9 +12,8 @@ use crate::decode::dropouts;
 use rayon::prelude::*;
 
 use crate::optimized::{
-    eval_spline_at, eval_spline_value_deriv_k, make_interp_spline_scaled, scale_field_sinc,
-    sinc_lut,
-    SincScaleParams,
+    eval_spline_at, make_interp_spline_scaled, scale_spline,
+    sinc_lut, spline_pieces_from_bspline, PPoly,
 };
 use crate::spec::{CalibLevels, DecoderSpec};
 
@@ -53,6 +51,7 @@ pub(crate) struct PrevField {
     pub sync_confidence: i64,
     pub valid: bool,
     pub startloc: u64,
+    pub readloc: u64,
     pub demod: Arc<Vec<f32>>,
     pub lineoffset: usize,
     pub outlinecount: usize,
@@ -133,6 +132,21 @@ pub(crate) struct FieldData {
     pub startloc: u64,
 }
 
+impl Drop for FieldData {
+    fn drop(&mut self) {
+        // A field can be discarded (redo, rejected field, analog audio off)
+        // before `downscale` consumes `audio_pend`. That background job is
+        // spawned on the global rayon pool and still calls the FFT; wait for
+        // it here so no worker can outlive the decoder and touch C++ statics
+        // while the process is shutting down.
+        if let Some(cell) = self.audio_pend.take() {
+            while cell.get().is_none() {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
 /// A decoded field. Owns a working copy of the calibration levels (the
 /// `getpulses` retry may recalibrate ire0) and its own `Arc` handle to the
 /// spec, so a field can outlive any borrow of the decoder that built it.
@@ -173,6 +187,11 @@ pub(crate) struct Field {
     pub pal_phase_adjust: [f64; 4],
     pub phase_adjust_median: f64,
     pub field_phase_id: i64,
+    pub phase_id_fallback: bool,
+    pub line0loc: Option<f64>,
+    pub trust_window: bool,
+    pub decoded_imtf_strength: f64,
+    pub decoded_video_eq: Option<Vec<(f64,f64)>>,
     pub burstmedian: f64,
     pub linecode: Vec<Option<i64>>,
     pub out_scale: f64,
@@ -183,8 +202,9 @@ pub(crate) struct Field {
     /// data, so precomputing them early is observationally identical).
     pub dropouts_cached: Option<(Vec<usize>, Vec<usize>, Vec<usize>)>,
     /// The raw (f32) downscaled luma.
-    /// Downscaled interleaved int16 audio for the .pcm output.
-    pub dsaudio: Vec<i16>,
+    /// Downscaled interleaved audio (int16 values, or genuine 24-bit values
+    /// in int32 for CVBS output).
+    pub dsaudio: Vec<i32>,
     /// EFM slice for the .efm output (fed to the PLL at write time).
     pub efmout: Vec<i16>,
     pub lt: Timings,
@@ -400,6 +420,7 @@ fn f32_threshold(high: f64) -> f32 {
 /// The run boundaries are the only thing the state machine reacts to, so this is
 /// the scalar form of that machine — kept as the reference the vector path is
 /// differentially tested against, and used verbatim on targets without AVX2.
+#[allow(dead_code)]
 pub(crate) fn findpulses_scalar(sync_ref: &[f32], high: f64) -> Vec<Pulse> {
     let mut in_pulse = sync_ref.first().map_or(false, |&v| f64::from(v) <= high);
     let mut starts = Vec::new();
@@ -622,6 +643,11 @@ impl Field {
             phase_adjust_median: 0.0,
             pal_phase_adjust: [0.0; 4],
             field_phase_id: 1,
+            phase_id_fallback: false,
+            line0loc: None,
+            trust_window: false,
+            decoded_imtf_strength: 0.0,
+            decoded_video_eq: None,
             burstmedian: 0.0,
             linecode: vec![None; 3],
             out_scale: 0.0,
@@ -648,6 +674,26 @@ impl Field {
 
     /// Snapshot the state a later field needs from this one (port of the
     /// `prevfield` chain in the Python decoder).
+    pub fn to_prevfield_clone(&self) -> PrevField {
+        PrevField {
+            linelocs: self.linelocs.clone(),
+            linecount: self.linecount.unwrap_or(0),
+            is_first_field: self.is_first_field(),
+            sync_confidence: self.sync_confidence,
+            valid: self.valid,
+            startloc: self.data.startloc,
+            readloc: self.readloc,
+            demod: Arc::new(self.data.video.demod.clone()),
+            lineoffset: self.lineoffset,
+            outlinecount: self.outlinecount,
+            phase_adjust_median: self.phase_adjust_median,
+            field_phase_id: self.field_phase_id,
+            pal_phase_adjust: self.pal_phase_adjust,
+            dspicture: Arc::new(self.dspicture.clone()),
+            out_scale: self.out_scale,
+        }
+    }
+
     pub fn to_prevfield(&mut self) -> PrevField {
         PrevField {
             linelocs: self.linelocs.clone(),
@@ -656,6 +702,7 @@ impl Field {
             sync_confidence: self.sync_confidence,
             valid: self.valid,
             startloc: self.data.startloc,
+            readloc: self.readloc,
             demod: Arc::new(std::mem::take(&mut self.data.video.demod)),
             lineoffset: self.lineoffset,
             outlinecount: self.outlinecount,
@@ -750,6 +797,30 @@ impl Field {
         ((_begin + begin_offset) as usize, (_begin + _length + begin_offset) as usize + 1)
     }
 
+    /// Port of `lineslice_tbc(..., keepphase=True)`.
+    pub fn lineslice_tbc_keepphase(
+        &self,
+        l: usize,
+        begin: Option<f64>,
+        length: Option<f64>,
+    ) -> (usize, usize) {
+        let outlinelen = self.outlinelen as f64;
+        let mut _begin = outlinelen * (l - 1) as f64;
+        let begin_offset = match begin {
+            Some(b) => {
+                let o = self.usectooutpx(b);
+                (o / 4.0).floor() * 4.0
+            }
+            None => 0.0,
+        };
+        _begin += begin_offset;
+        let _length = match length {
+            Some(l) => self.usectooutpx(l),
+            None => outlinelen,
+        };
+        (_begin.round() as usize, (_begin + _length).round() as usize)
+    }
+
     /// Port of `lineslice_tbc`: a slice of the TBC picture for (pre-TBC) line `l`.
     pub fn lineslice_tbc(&self, l: usize, begin: Option<f64>, length: Option<f64>) -> (usize, usize) {
         let outlinelen = self.outlinelen as f64;
@@ -771,10 +842,13 @@ impl Field {
     // -----------------------------------------------------------------------
 
     pub fn hz_to_output_array(&self, input: &[f32]) -> Vec<u16> {
-        let scale = self.out_scale / self.levels.hz_ire;
-        let offset = self.spec.sys_output_zero as f64
-            - self.levels.vsync_ire * self.out_scale
-            - self.levels.ire0 * scale;
+        // Numba compiles the reference loop with fastmath, which rewrites
+        // input*scale + offset + 0.5 into these fused double operations:
+        //   base = fma(-vsync, out_scale, output_zero + 0.5)
+        //   value = fma((input - ire0) * out_scale, 1/hz_ire, base)
+        let recip = 1.0 / self.levels.hz_ire;
+        let base = (-self.levels.vsync_ire)
+            .mul_add(self.out_scale, self.spec.sys_output_zero as f64 + 0.5);
         // Elementwise map: chunk-parallel with identical per-sample
         // arithmetic, so the output is bit-identical to the serial loop.
         let mut out = vec![0u16; input.len()];
@@ -782,7 +856,8 @@ impl Field {
             .zip(input.par_chunks(16384))
             .for_each(|(dst, src)| {
                 for (slot, &sample) in dst.iter_mut().zip(src.iter()) {
-                    let value = f64::from(sample) * scale + offset + 0.5;
+                    let scaled = (f64::from(sample) - self.levels.ire0) * self.out_scale;
+                    let value = scaled.mul_add(recip, base);
                     *slot = value.clamp(0.0, 65535.0) as u16;
                 }
             });
@@ -976,7 +1051,7 @@ impl Field {
         if !hlens.is_empty() {
             lt.hsync_median = median_f64_(&mut hlens);
         } else {
-            lt.hsync_median = self.spec.sys_hsync_pulse_us;
+            lt.hsync_median = hsync_typical;
         }
 
         let hsync_min = lt.hsync_median + self.usectoinpx(-0.5, None, None);
@@ -1393,10 +1468,11 @@ impl Field {
     ) -> (Option<f64>, Option<bool>) {
         self.sync_confidence = 100;
 
-        let limit = if self
-            .prevfield
-            .as_ref()
-            .is_some_and(|p| p.valid && p.skip_check(&self.spec, &self.levels) >= 50)
+        let limit = if self.trust_window
+            || self
+                .prevfield
+                .as_ref()
+                .is_some_and(|p| p.valid && p.skip_check(&self.spec, &self.levels) >= 50)
         {
             Some(100)
         } else {
@@ -1545,24 +1621,17 @@ impl Field {
             }
         }
         self.is_first_field = is_first_field;
-
-        // `compute_linelocs` hard-codes the NTSC field heights here (263/262)
-        // even for PAL, and `FieldPAL.process` only overwrites them with
-        // 312/313 *after* `calc_burstmedian` has run. That matters: PAL's
-        // `get_burstlevel` -> `lineslice` -> `get_linelen` branches on
-        // `line >= linecount + lineoffset`, so during the burst median the
-        // reference uses the backwards difference for lines >= 262 rather
-        // than the neighbour midpoint. Using `sys_field_lines` (313) took the
-        // midpoint branch for every line and moved the slice bounds by one
-        // sample on the handful of lines whose slice start lands within ~1e-3
-        // of an integer, which flips those burst levels by ~1000 raw units
-        // and the field's median by 0.006 IRE.
-        self.linecount = Some(if is_first_field.unwrap_or(false) { 263 } else { 262 });
+        self.line0loc = line0loc;
+        let first_flag = is_first_field.unwrap_or(false);
+        self.linecount = Some(self.spec.sys_field_lines[if first_flag { 0 } else { 1 }]);
         let linecount = self.linecount.unwrap();
 
         // Number of lines to actually process; the entire following VSYNC is
         // processed.
-        let proclines = self.outlinecount + self.lineoffset + 10 + if self.spec.sys.pal { 3 } else { 0 };
+        let mut proclines = self.outlinecount + self.lineoffset + 10;
+        if self.spec.sys.pal {
+            proclines += 3;
+        }
 
         // lastlineloc comes from the next vblank (may be None).
         let lastlineloc = self.vblank_next;
@@ -1585,6 +1654,16 @@ impl Field {
         // If we don't have enough data at the end, move on to the next field.
         let lastline = (self.rawpulses.last().unwrap().start - line0loc) / meanlinelen;
         if lastline < proclines as f64 {
+            let windowlines = (self.data.video.demod.len() as f64 - line0loc) / meanlinelen;
+            if windowlines >= proclines as f64 + 100.0 {
+                if !self.initphase {
+                    tracing::error!(
+                        "Sync lost at line {} of the field - dropping field",
+                        lastline as i64
+                    );
+                }
+                return (Vec::new(), Vec::new(), Some(line0loc + (self.inlinelen * 200) as f64));
+            }
             // `line0loc` is measured from the start of this field's demod
             // window, so `line0loc - meanlinelen*20` can be negative here
             // (the vsync sits at the very start of a window that has almost
@@ -1632,7 +1711,7 @@ impl Field {
 
             // only record if it's closer to the (probable) beginning of the line.
             // Out-of-range indices are skipped (never looked up below).
-            if rlineloc_idx >= proclines_usize {
+            if rlineloc < 0.0 || rlineloc_idx >= proclines_usize {
                 continue;
             }
             if lineloc_distance > self.spec_hsync_tolerance()
@@ -1992,6 +2071,20 @@ impl Field {
 
     /// Port of `computewow_scaled`: build the spline over line locations and
     /// evaluate per-output-sample coordinates and wow factors.
+    /// ld-decode 8.0 wow spline: interpolating B-spline through
+    /// (expected position, actual line location), converted to the PPoly
+    /// pieces the scaler evaluates (port of `wow_spline` + `spline_pieces`).
+    pub fn wow_ppoly(&self) -> Result<PPoly> {
+        let actual_linelocs: Vec<f64> = self.linelocs.iter().map(|&v| f64::from(v)).collect();
+        let expected_linelocs: Vec<f64> = (0..actual_linelocs.len())
+            .map(|i| i as f64 * self.inlinelen as f64)
+            .collect();
+        let k = self.spec.wow_interpolation_method.spline_degree();
+        let (t, c) = make_interp_spline_scaled(&expected_linelocs, &actual_linelocs, k)?;
+        Ok(spline_pieces_from_bspline(&t, &c, k))
+    }
+
+    #[allow(dead_code)]
     pub fn computewow_scaled(&mut self) -> Result<(Vec<f64>, Vec<f64>)> {
         let actual_linelocs: Vec<f64> = self.linelocs.iter().map(|&v| f64::from(v)).collect();
         let expected_linelocs: Vec<f64> = (0..actual_linelocs.len())
@@ -2078,6 +2171,52 @@ impl Field {
 
     /// Port of `Field.downscale` (video path only; analog audio is not yet
     /// ported). `final_=true` converts the luma to u16.
+    /// Port of 8.0 `Field.efm_tbc`: resample the filtered EFM waveform onto
+    /// the video line time-base (dsp.scale cubic interpolation per line).
+    fn efm_tbc(&self) -> Vec<i16> {
+        let fdata: Vec<f64> = self.data.efm.iter().map(|&v| f64::from(v)).collect();
+        let linelen = self.inlinelen;
+        let delay = self.spec.delays.video_white;
+        let startline = if self.spec.sys.pal { 1 } else { self.lineoffset };
+        let linecount = self.linecount.unwrap_or(self.outlinecount);
+        let endline = startline + linecount;
+        let mut out: Vec<i16> = Vec::with_capacity(linecount.saturating_mul(linelen));
+        let scale = |begin: f64, end: f64| -> Vec<f64> {
+            let sfactor = (end - begin) / linelen as f64;
+            let mut o = vec![0.0f64; linelen];
+            for (i, slot) in o.iter_mut().enumerate() {
+                let coord = i as f64 * sfactor + begin;
+                let icoord = coord as i64;
+                let start = icoord - 1;
+                let x = coord - icoord as f64;
+                if start < 0 || start + 3 >= fdata.len() as i64 {
+                    continue;
+                }
+                let s = start as usize;
+                let p0 = fdata[s];
+                let p1 = fdata[s + 1];
+                let p2 = fdata[s + 2];
+                let p3 = fdata[s + 3];
+                *slot = p1
+                    + 0.5
+                        * x
+                        * (p2 - p0
+                            + x * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3
+                                + x * (3.0 * (p1 - p2) + p3 - p0)));
+            }
+            o
+        };
+        for l in startline..endline {
+            let begin = self.linelocs[l] - delay;
+            let end = self.linelocs[l + 1] - delay;
+            for v in scale(begin, end) {
+                let clipped = v.clamp(-32768.0, 32767.0).round_ties_even();
+                out.push(clipped as i16);
+            }
+        }
+        out
+    }
+
     /// Bounds of this field's EFM slice — `[linelocs[1], linelocs[linecount+1])`
     /// — or `None` when the field is too short or the bounds are out of range.
     /// `downscale` cuts `efmout` with this; the driver calls the same helper so
@@ -2113,24 +2252,12 @@ impl Field {
     ) -> Result<Vec<f32>> {
         let sub = std::env::var_os("LD_SUBTIME").is_some();
         let t0 = std::time::Instant::now();
-        let (interpolated_pixel_locs, wowfactors) = self.computewow_scaled()?;
+        let pp = self.wow_ppoly()?;
+        let outscale = self.inlinelen as f64 / self.outlinelen as f64;
+        let npixels = (self.outlinecount + self.lineoffset + 1) * self.outlinelen;
+        let xq: Vec<f64> = (0..npixels).map(|i| i as f64 * outscale).collect();
+        let out_start = outwidth * (self.lineoffset + 1);
         let t_wow = t0.elapsed().as_nanos() as u64;
-        if let Some(p) = std::env::var_os("LD_DUMP_WOW") {
-            use std::io::Write;
-            let filter = std::env::var("LD_DUMP_WOW_FILTER").unwrap_or_default();
-            let ok = filter.is_empty()
-                || filter.split(',').any(|s| {
-                    s == self.data.startloc.to_string() || s == self.readloc.to_string()
-                });
-            if ok {
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-                    let _ = writeln!(f, "# startloc={} linesout={} outwidth={}", self.data.startloc, linesout, outwidth);
-                    for (a, b) in interpolated_pixel_locs.iter().zip(wowfactors.iter()) {
-                        let _ = writeln!(f, "{:.17} {:.17}", a, b);
-                    }
-                }
-            }
-        }
 
         if let Some(p) = std::env::var_os("LD_DUMP_SCALE_IN") {
             use std::io::Write;
@@ -2185,18 +2312,16 @@ impl Field {
             } else {
                 None
             };
-            scale_field_sinc(
+            scale_spline(
                 channel_data,
                 &mut dsout,
-                &interpolated_pixel_locs,
-                &wowfactors,
+                out_start,
+                &xq,
+                &pp,
                 sinc_lut(),
-                SincScaleParams {
-                    lineoffset: self.lineoffset,
-                    outwidth,
-                    wow_level_adjust_smoothing: self.spec.wow_level_adjust_smoothing,
-                    level_adjust_threshold: 15.0,
-                },
+                outwidth as f64,
+                self.spec.wow_level_adjust_smoothing,
+                15.0,
             );
             if let Some(handle) = dod_handle {
                 dropouts = Some(handle.join().expect("dropout detection panicked"));
@@ -2291,15 +2416,19 @@ impl Field {
                 audio_freq,
                 self.data.startloc,
                 self.data.audio_f32,
+                if self.spec.output_cvbs { 24 } else { 16 },
             );
             self.dsaudio = dsaudio;
 
         }
         let t_aud = t3.elapsed().as_nanos() as u64;
 
-        // EFM: slice the equalised signal between the first and last lines.
+        // EFM: slice the equalised signal between the first and last lines
+        // (or time-base-correct it onto the video line grid with --tbc_efm).
         let t4 = std::time::Instant::now();
-        if let Some((start, end)) = self.efm_slice_bounds() {
+        if self.spec.tbc_efm {
+            self.efmout = self.efm_tbc();
+        } else if let Some((start, end)) = self.efm_slice_bounds() {
             let linecount = self.linecount.unwrap_or(self.outlinecount);
                     if let Some(p) = std::env::var_os("LD_DUMP_LINELOCS_FULL") {
                         use std::io::Write;
@@ -2409,40 +2538,36 @@ impl Field {
     // NTSC colour burst tracking
     // -----------------------------------------------------------------------
 
-    pub fn get_burstlevel(&self, l: usize, linelocs: Option<&[f64]>) -> f64 {
+    pub fn get_burstlevel(&self, l: usize, linelocs: Option<&[f64]>) -> Option<f64> {
         let (start, end) = self.lineslice(l, Some(5.5), Some(2.4), linelocs, 0.0);
         if start >= end || end > self.data.video.demod.len() {
-            return if self.spec.sys.pal { f64::NAN } else { 0.0 };
+            return None;
         }
         let burstarea = &self.data.video.demod[start..end];
-        if self.spec.sys.pal {
-            // `FieldPAL.get_burstlevel` copies the slice, centres it in f32
-            // (`burstarea -= nb_mean(burstarea)`), bails out (None) above
-            // 30 IRE and then calls `rms`, which centres the already-centred
-            // data a *second* time inside
-            // `np.mean(np.square(arr - np.mean(arr)))`. Both centrings are
-            // load-bearing: centring only once (inside `rms`, as the port used
-            // to) shifts every line's level by up to ~2 ulp at 1e5, which
-            // moves the median by ~0.006 IRE on real PAL fields.
-            let mean = mean_f32(burstarea);
-            let centred: Vec<f32> = burstarea.iter().map(|&v| v - mean).collect();
-            if centred.iter().any(|&v| f64::from(v) > 30.0 * self.levels.hz_ire) {
-                return f64::NAN;
+        // 8.0 base get_burstlevel centres in f32 before the limit test and
+        // then `rms` centres again; both centrings are load-bearing.
+        let mean = mean_f32(burstarea);
+        let centred: Vec<f32> = burstarea.iter().map(|&v| v - mean).collect();
+        let max_ire = if self.spec.sys.pal { Some(30.0) } else { None };
+        if let Some(m) = max_ire {
+            let limit = m * self.levels.hz_ire;
+            // Python's max(): a NaN stands only in first place.
+            let mut peak = centred[0];
+            for &v in centred.iter().skip(1) {
+                if v > peak { peak = v; }
             }
-            return f64::from(rms(&centred)) * std::f64::consts::SQRT_2;
+            if f64::from(peak) > limit {
+                return None;
+            }
         }
-        f64::from(rms(burstarea)) * std::f64::consts::SQRT_2
+        Some(f64::from(rms(&centred)) * std::f64::consts::SQRT_2)
     }
 
     fn calc_burstmedian(&self, _spec: &DecoderSpec) -> f64 {
-        // Each line's burst level is an independent pure gather+RMS, so the
-        // 253 slice computations run in parallel; the median below sorts the
-        // same 253 values either way, keeping the result bit-identical.
         let lines = if self.spec.sys.pal { 11..313 } else { 11..264 };
         let burstlevel: Vec<f64> = lines
             .into_par_iter()
-            .map(|l| self.get_burstlevel(l, None))
-            .filter(|v| !v.is_nan())
+            .filter_map(|l| self.get_burstlevel(l, None))
             .collect();
         let median = if burstlevel.is_empty() {
             0.0
@@ -2586,160 +2711,82 @@ impl Field {
     }
 
     /// Port of `compute_burst_offsets`.
-    fn compute_burst_offsets(&mut self, linelocs: &[f64]) -> (bool, HashMap<usize, f64>) {
-        // prev_phaseadjust is the same for every line, resolved once here.
+    fn compute_burst_offsets(&mut self, linelocs: &[f64]) -> (bool, Vec<bool>, Vec<f64>) {
         let mut prev_phaseadjust = self.phase_adjust_median;
         if prev_phaseadjust == 0.0 {
             if let Some(prev) = &self.prevfield {
                 prev_phaseadjust = prev.phase_adjust_median;
             }
         }
-        // Each line's burst analysis is an independent pure read over the
-        // demodulated data, so the 266 per-line computations run in parallel;
-        // the fold below applies them in line order, keeping `rising_sum`,
-        // the adjs map and the dump output identical to the serial loop.
-        // Coarse chunks on purpose: 266 tiny rayon tasks cost more in wakeups
-        // and scheduler traffic than the per-line work itself (measured ~0.5 ms
-        // slower than a straight serial loop). 24 lines per task keeps the pool
-        // busy with a handful of long-enough jobs.
-        const BURST_CHUNK: usize = 24;
-        // Sum of the per-task durations: budgeted against the section's wall
-        // time it says whether this stage is short of threads or just slow.
-        let burst_cpu = std::sync::atomic::AtomicU64::new(0);
-        let burst_t0 = std::time::Instant::now();
-        let mut per_line: Vec<(Option<bool>, f64)> = vec![(None, 0.0); 266];
-        per_line
-            .par_chunks_mut(BURST_CHUNK)
-            .enumerate()
-            .for_each(|(ci, chunk)| {
-                let c0 = std::time::Instant::now();
-                for (i, slot) in chunk.iter_mut().enumerate() {
-                    let l = ci * BURST_CHUNK + i;
-                    *slot = self.compute_line_bursts(linelocs, l, prev_phaseadjust);
-                }
-                burst_cpu.fetch_add(
-                    c0.elapsed().as_nanos() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            });
-        if std::env::var_os("LD_SUBTIME").is_some() {
-            eprintln!(
-                "BURSTSPLIT wall={:.3} cpu={:.3} threads={}",
-                burst_t0.elapsed().as_nanos() as f64 / 1e6,
-                burst_cpu.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
-                rayon::current_num_threads()
-            );
-        }
-        if std::env::var_os("LD_DUMP_CLB").is_some() {
-            use std::io::Write;
-            let filter = std::env::var("LD_DUMP_CLB_RL").unwrap_or_default();
-            if filter.is_empty()
-                || filter.split(',').any(|s| s.parse::<u64>().ok() == Some(self.readloc))
-            {
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(std::env::var_os("LD_DUMP_CLB").unwrap())
-                {
-                    for (l, (rising, phase_adjust)) in per_line.iter().enumerate() {
-                        let _ = writeln!(
-                            f,
-                            "# rl={} l={} rising={:?} pa={:.9} prev={:.9}",
-                            self.readloc, l, rising, phase_adjust, prev_phaseadjust
-                        );
-                    }
-                }
+        let nlines = 266usize;
+        let mut measured = vec![false; nlines];
+        let mut rising = vec![false; nlines];
+        let mut adjs = vec![0.0f64; nlines];
+        for l in 0..nlines {
+            if l >= linelocs.len() {
+                break;
+            }
+            let (r, p) = self.compute_line_bursts(linelocs, l, prev_phaseadjust);
+            if let Some(r) = r {
+                measured[l] = true;
+                rising[l] = r;
+                adjs[l] = p / 2.0;
             }
         }
-        let mut rising_sum = 0usize;
-        let mut adjs: HashMap<usize, f64> = HashMap::new();
-        for (l, (rising, phase_adjust)) in per_line.into_iter().enumerate() {
-            let Some(rising) = rising else {
-                continue;
-            };
-
-            // For adjustments, 1/2 the phase_adjust value is used for better
-            // results.
-            adjs.insert(l, phase_adjust / 2.0);
-
-            let even_line = l % 2 == 0;
-            if even_line && rising {
-                rising_sum += 1;
-            }
-        }
-
-        // If more than half of the lines have rising phase alignment, it's
-        // (probably) field 1 or 4.
-        let field14 = rising_sum > (adjs.len() / 4);
-
-        // Python does `np.median([adjs[a] for a in adjs]) * 2` unconditionally:
-        // an empty list or any NaN entry makes the median NaN, and that NaN
-        // then poisons `phase_adjust_median` for subsequent fields (it is only
-        // replaced when `== 0`, and NaN never compares equal). Mirror exactly.
-        let mut vals: Vec<f64> = adjs.values().copied().collect();
-        let med = if vals.is_empty() || vals.iter().any(|v| v.is_nan()) {
-            f64::NAN
+        let rising_sum = (0..nlines).step_by(2)
+            .filter(|&l| measured[l] && rising[l])
+            .count();
+        let nmeasured = measured.iter().filter(|&&m| m).count();
+        let field14 = rising_sum > (nmeasured / 4);
+        if nmeasured > 0 {
+            let mut vals: Vec<f64> = (0..nlines).filter(|&l| measured[l]).map(|l| adjs[l]).collect();
+            self.phase_adjust_median = median_f64_(&mut vals) * 2.0;
         } else {
-            median_f64_(&mut vals)
-        };
-        self.phase_adjust_median = med * 2.0;
-
-        (field14, adjs)
+            self.phase_adjust_median = prev_phaseadjust;
+        }
+        (field14, measured, adjs)
     }
 
     /// Port of `refine_linelocs_burst`.
     fn refine_linelocs_burst(&mut self, spec: &DecoderSpec, linelocs: &[f64]) -> Vec<f64> {
-        let _bt = std::time::Instant::now();
         let mut linelocs_adj = linelocs.to_vec();
-
-        let (field14, adjs_new) = self.compute_burst_offsets(&linelocs_adj);
-        let _t_cbo = _bt.elapsed().as_nanos() as u64;
-
-        for l in 1..266 {
-            if !adjs_new.contains_key(&l) {
-                if l < self.linebad.len() {
-                    self.linebad[l] = true;
-                }
+        let nlines = 266usize.min(linelocs_adj.len());
+        let (field14, measured, adjs_new) = self.compute_burst_offsets(&linelocs_adj);
+        for l in 1..nlines {
+            if !measured[l] && l < self.linebad.len() {
+                self.linebad[l] = true;
             }
         }
-
-        // Compute the adjustments for each line but *do not* apply, so
-        // outliers can be bypassed.
-        let mut adjs: HashMap<usize, f64> = HashMap::new();
-        for l in 0..266.min(linelocs_adj.len()) {
-            if !linelocs_adj[l].is_nan() && !self.linebad[l] {
-                let lfreq = self.get_linefreq(Some(l), Some(linelocs));
-                if let Some(adj) = adjs_new.get(&l) {
-                    adjs.insert(l, f64::from(*adj) * lfreq * (1.0 / spec.sys_fsc_mhz));
-                }
+        let mut lines: Vec<usize> = Vec::new();
+        let mut adjs: Vec<f64> = Vec::new();
+        let linelens = self.get_linelens_for(&linelocs, 0..nlines);
+        for l in 0..nlines {
+            let bad = self.linebad.get(l).copied().unwrap_or(false);
+            if measured[l] && !linelocs_adj[l].is_nan() && !bad {
+                let lfreq = self.spec.samplesperline * linelens[l];
+                lines.push(l);
+                adjs.push(adjs_new[l] * lfreq * (1.0 / spec.sys_fsc_mhz));
             }
         }
-
-        let _t_adj1 = _bt.elapsed().as_nanos() as u64;
-        if !adjs.is_empty() {
-            let mut adj_vals: Vec<f64> = adjs.values().copied().collect();
-            // Python: np.median of the adj values; any NaN propagates.
-            let adjs_median = if adj_vals.iter().any(|v| v.is_nan()) {
-                f64::NAN
-            } else {
-                median_f64_(&mut adj_vals)
-            };
-            let mut lastvalid_adj = adjs_median;
-
-            for l in 0..266.min(linelocs_adj.len()) {
-                if let Some(adj) = adjs.get(&l) {
-                    if inrange(adj - adjs_median, -2.0, 2.0) {
-                        linelocs_adj[l] += *adj;
-                        lastvalid_adj = *adj;
-                    } else {
-                        linelocs_adj[l] += lastvalid_adj;
-                    }
-                } else {
-                    linelocs_adj[l] += lastvalid_adj;
-                }
+        if !lines.is_empty() {
+            let adjs_median = median_f64_(&mut adjs.clone());
+            let mut valid = vec![false; nlines];
+            for (k, &l) in lines.iter().enumerate() {
+                let d = adjs[k] - adjs_median;
+                valid[l] = d >= -2.0 && d <= 2.0;
             }
-
-            // (first field, field14) -> fieldPhaseID
+            let mut adj = vec![0.0f64; nlines];
+            for (k, &l) in lines.iter().enumerate() {
+                adj[l] = adjs[k];
+            }
+            let mut lastvalid: i64 = -1;
+            for l in 0..nlines {
+                if valid[l] {
+                    lastvalid = l as i64;
+                }
+                let delta = if lastvalid >= 0 { adj[lastvalid as usize] } else { adjs_median };
+                linelocs_adj[l] += delta;
+            }
             let is_first = self.is_first_field.unwrap_or(false);
             self.field_phase_id = match (is_first, field14) {
                 (true, true) => 1,
@@ -2749,18 +2796,27 @@ impl Field {
             };
         } else {
             self.field_phase_id = 1;
-        }
-
-        if std::env::var_os("LD_SUBTIME").is_some() {
-            let t_end = _bt.elapsed().as_nanos() as u64;
-            eprintln!(
-                "BURSTSPLIT cbo={:.3} adj1={:.3} apply={:.3} ms",
-                _t_cbo as f64 / 1e6,
-                (_t_adj1 - _t_cbo) as f64 / 1e6,
-                (t_end - _t_adj1) as f64 / 1e6
-            );
+            self.phase_id_fallback = true;
         }
         linelocs_adj
+    }
+
+    fn get_linelens_for(&self, linelocs: &[f64], lines: std::ops::Range<usize>) -> Vec<f64> {
+        let last_line = self.linecount.unwrap_or(0) + self.lineoffset;
+        lines
+            .map(|line| {
+                let length = if line >= last_line && line > 0 && line < linelocs.len() {
+                    linelocs[line] - linelocs[line - 1]
+                } else if line > 0 && line + 1 < linelocs.len() {
+                    (linelocs[line + 1] - linelocs[line - 1]) / 2.0
+                } else if linelocs.len() >= 2 {
+                    linelocs[1] - linelocs[0]
+                } else {
+                    self.inlinelen as f64
+                };
+                if length <= 0.0 { self.inlinelen as f64 } else { length }
+            })
+            .collect()
     }
 
     /// Port of `decodephillipscode`.
@@ -2825,12 +2881,16 @@ impl Field {
         let end = (self.lineoffset + linecount).min(self.linelocs.len());
         let mut lld2max = 0.0f64;
         if self.lineoffset + 2 <= end {
+            let mut over4 = 0i64;
             for i in self.lineoffset..end - 2 {
                 let lld2 = self.linelocs[i + 2] - 2.0 * self.linelocs[i + 1] + self.linelocs[i];
                 lld2max = lld2max.max(lld2);
+                if lld2 > 4.0 {
+                    over4 += 1;
+                }
             }
             if lld2max > 4.0 {
-                newconf = 45;
+                newconf = (50 - 5 * over4).max(0);
             }
         }
         newconf = newconf.max(0);
@@ -2883,9 +2943,13 @@ impl Field {
     }
 
     /// `get_following_field_number`: the previous field's phase + 1 (8 -> 1).
-    fn following_field_number(&self) -> i64 {
+    fn following_field_number(&mut self) -> i64 {
+        self.phase_id_fallback = true;
         match &self.prevfield {
-            Some(p) => p.field_phase_id % 8 + 1,
+            Some(p) => {
+                let n = p.field_phase_id + 1;
+                if n == 9 { 1 } else { n }
+            }
             None => 1,
         }
     }
@@ -2894,10 +2958,10 @@ impl Field {
     /// parity and the burst on line 6 (present on fields 2 and 3), then fields
     /// 5-8 told from 1-4 by the burst phase on lines 7, 11, 15, 19.
     fn determine_field_number(&mut self) -> i64 {
-        let bl6 = self.get_burstlevel(6, None);
-        if bl6.is_nan() {
-            return self.following_field_number();
-        }
+        let bl6 = match self.get_burstlevel(6, None) {
+            Some(v) => v,
+            None => return self.following_field_number(),
+        };
         let bl6 = bl6 / self.levels.hz_ire;
         let hasburst = if inrange(bl6, self.burstmedian * 0.8, self.burstmedian * 1.2) {
             true
@@ -2913,11 +2977,7 @@ impl Field {
             (false, false) => 4,
         };
 
-        // The burst channel for those lines (the third channel holds the
-        // pilot on PAL); `compute_line_bursts` reads it as `demod_burst`.
         let lines = [7usize, 11, 15, 19];
-        let burst = self.pal_burst_signal(&lines);
-        let saved = std::mem::replace(&mut self.data.video.demod_burst, burst);
         let prev: [f64; 4] = self.prevfield.as_ref().map_or([0.0; 4], |p| p.pal_phase_adjust);
         let linelocs = self.linelocs.clone();
         let (mut rcount, mut count) = (0, 0);
@@ -2929,7 +2989,6 @@ impl Field {
                 count += 1;
             }
         }
-        self.data.video.demod_burst = saved;
 
         if count == 0 || rcount * 2 == count {
             return self.following_field_number();
@@ -2943,6 +3002,7 @@ impl Field {
 
     /// 7.4's burst channel (`FVideoBurst` on the clamped raw demod) around
     /// the given lines, one demod block per line; zero elsewhere.
+    #[allow(dead_code)]
     fn pal_burst_signal(&self, lines: &[usize]) -> Vec<f32> {
         let raw = &self.data.video.demod_raw;
         let mut out = vec![0.0f32; raw.len()];
@@ -2973,36 +3033,45 @@ impl Field {
     fn refine_linelocs_pilot(&self, linelocs: &[f64]) -> Vec<f64> {
         let mut out = linelocs.to_vec();
         let n = 323.min(linelocs.len());
-        let pilot = &self.data.video.demod_burst;
+        let pilot = &self.data.video.demod_pilot;
         let freq = self.spec.freq;
         let linelen = self.inlinelen as f64;
+        let length_px = self.usectoinpx(6.0, None, None);
         let mut zcs = vec![0.0f64; n];
         let mut plen = vec![0.0f64; n];
         let mut prev = 0.0;
         for l in 0..n {
             let mut adjfreq = freq;
             if l > 1 {
-                adjfreq /= (linelocs[l] - linelocs[l - 1]) / linelen;
+                let spacing = (linelocs[l] - linelocs[l - 1]) / linelen;
+                if spacing > 0.1 {
+                    adjfreq = freq * spacing;
+                }
             }
             let pl = (adjfreq / self.spec.sys.pilot_mhz) / 2.0;
             plen[l] = pl;
-            let (start, stop) = self.lineslice(l, Some(0.0), Some(6.0), Some(linelocs), 0.0);
-            let stop = stop.min(pilot.len());
+            let begin = linelocs[l];
+            let start = begin as usize;
+            let stop = ((begin + length_px + 1.0) as usize).min(pilot.len());
+            let lsoffset = begin - start as f64;
             let zc = if start < stop {
                 let pilots = &pilot[start..stop];
-                let peakloc = pilots
-                    .iter()
-                    .enumerate()
-                    .fold((0usize, -1.0f32), |m, (i, &v)| if v.abs() > m.1 { (i, v.abs()) } else { m })
-                    .0;
-                calczc_do(pilots, peakloc, 0.0, 0, 10).map(|z| (z - (linelocs[l] - start as f64)) / pl)
+                let mut peakloc = 0usize;
+                let mut mx = -1.0f32;
+                for (i, &v) in pilots.iter().enumerate() {
+                    let v = v.abs();
+                    if v > mx {
+                        mx = v;
+                        peakloc = i;
+                    }
+                }
+                calczc_do(pilots, peakloc, 0.0, 0, 16).map(|z| (z - lsoffset) / pl)
             } else {
                 None
             };
             zcs[l] = zc.unwrap_or(prev);
             prev = zcs[l];
         }
-        // Circular mean of the fractional phases (`angular_mean_helper`).
         let (mut c, mut sn) = (0.0f64, 0.0f64);
         for &z in &zcs {
             let x = z - z.trunc();
@@ -3110,7 +3179,7 @@ impl Field {
 
         // Subcarrier phase offset in degrees, calibrated for correct NTSC
         // burst phase (~147 deg) at the output.
-        let fsc_phase_deg = 117.25;
+        let fsc_phase_deg = 121.71;
         let shift_samples = (fsc_phase_deg / 360.0) / self.spec.sys_fsc_mhz * self.spec.freq;
         self.linelocs = linelocs4.iter().map(|&v| v - shift_samples).collect();
 
@@ -3202,22 +3271,20 @@ fn clb_findbursts(
     }
 
     if zc_count > 0 {
-        // Computed over the full fixed-size arrays, exactly like the numba
-        // original (zero-filled entries contribute their (near-integer)
-        // cycle count).
-        let zc_cycles: Vec<f64> = zcs
+        // Only the crossings found: the zero-filled slots past zc_count must
+        // not join the median or the rising count.
+        let zc_cycles: Vec<f64> = zcs[..zc_count]
             .iter()
             .map(|&zc| (bstart as f64 + f64::from(zc) - s_rem) / zcburstdiv + phase_adjust)
             .collect();
         let zc_rounds: Vec<i64> = zc_cycles.iter().map(|&c| (c + 0.5) as i64).collect();
-        let diffs: Vec<f64> = zc_rounds
+        let mut diffs: Vec<f64> = zc_rounds
             .iter()
             .zip(&zc_cycles)
             .map(|(&r, &c)| r as f64 - c)
             .collect();
-        let mut diffs = diffs;
         phase_adjust += median_f64_(&mut diffs);
-        rising_count = (0..16)
+        rising_count = (0..zc_count)
             .filter(|&k| isrising[k] != (zc_rounds[k] % 2 != 0))
             .count();
     }
@@ -3236,6 +3303,7 @@ fn clb_findbursts(
 /// inline loop, so the resulting spans — and every spline value derived from
 /// them — are bit-for-bit the same.
 #[inline]
+#[allow(dead_code)]
 fn knot_span(t: &[f64], k: usize, nt: usize, x: f64, span: &mut usize) {
     if x <= t[k] {
         *span = k;

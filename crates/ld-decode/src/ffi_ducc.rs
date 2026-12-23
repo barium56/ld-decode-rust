@@ -70,6 +70,27 @@ unsafe extern "C" {
         in_row_stride: isize,
         out: *mut f64,
     );
+    fn duccq_sse2_c2r_f32_batch_rows(
+        k: c_int,
+        n: c_int,
+        inp: *const f32,
+        in_row_stride: isize,
+        out: *mut f32,
+    );
+    fn duccq_avx2fma_c2r_f32_batch_rows(
+        k: c_int,
+        n: c_int,
+        inp: *const f32,
+        in_row_stride: isize,
+        out: *mut f32,
+    );
+    fn duccq_avx2_c2r_f32_batch_rows(
+        k: c_int,
+        n: c_int,
+        inp: *const f32,
+        in_row_stride: isize,
+        out: *mut f32,
+    );
     fn duccq_sse2_ifft_batch_rows_ip(k: c_int, n: c_int, buf: *mut f64);
     fn duccq_avx2fma_ifft_batch_rows_ip(k: c_int, n: c_int, buf: *mut f64);
     fn duccq_avx2_ifft_batch_rows_ip(k: c_int, n: c_int, buf: *mut f64);
@@ -539,6 +560,51 @@ pub fn irfft_batch_rows_strided(
     }
 }
 
+/// The single-precision batched real-inverse entry point of the active engine.
+fn c2r_f32_batch_fn() -> unsafe extern "C" fn(c_int, c_int, *const f32, isize, *mut f32) {
+    #[cfg(test)]
+    {
+        if let Some(e) = TEST_OVERRIDE.with(|c| c.get()) {
+            return match e {
+                FftEngine::Sse2 => duccq_sse2_c2r_f32_batch_rows,
+                FftEngine::Avx2Fma => duccq_avx2fma_c2r_f32_batch_rows,
+                FftEngine::Avx2 => duccq_avx2_c2r_f32_batch_rows,
+            };
+        }
+    }
+    match active_engine() {
+        FftEngine::Sse2 => duccq_sse2_c2r_f32_batch_rows,
+        FftEngine::Avx2Fma => duccq_avx2fma_c2r_f32_batch_rows,
+        FftEngine::Avx2 => duccq_avx2_c2r_f32_batch_rows,
+    }
+}
+
+/// Batched inverse real FFT in single precision: `k` rows of `n/2+1`
+/// complex64 (at `row_stride` complex elements apart) inverted into `k`
+/// contiguous rows of `n` floats, normalized by 1/n. Matches
+/// `scipy.fft.irfft(complex64, n, axis=...)` bit-for-bit.
+pub fn irfft_f32_batch_rows_strided(
+    k: usize,
+    n: usize,
+    spectra: &[Complex32],
+    row_stride: usize,
+    out: &mut [f32],
+) {
+    debug_assert!(row_stride >= n / 2 + 1);
+    debug_assert!((k - 1) * row_stride + n / 2 + 1 <= spectra.len());
+    debug_assert_eq!(out.len(), k * n);
+    let f_batch = c2r_f32_batch_fn();
+    unsafe {
+        f_batch(
+            k as c_int,
+            n as c_int,
+            spectra.as_ptr() as *const f32,
+            row_stride as isize,
+            out.as_mut_ptr(),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,7 +818,6 @@ mod tests {
     /// `scipy.fft.fft` of a *real* array — what the kernel's `indata_fft` and
     /// `demod_fft` are: pocketfft computes the r2c half and reflects it, so this
     /// pins the r2c result *and* the reflection in one comparison.
-    #[test]
     /// `scipy.fft.fft` of a **float32** array, which `runfilter_audio_phase2`
     /// passes it on every PAL field (its stage-1 audio is longer than
     /// `blocklen`, so `a2_in = a2_in_real` and the transform is complex64). The

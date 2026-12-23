@@ -8,6 +8,7 @@
 //! machinery (knots/coefficients and evaluation) is ported from the tape-decode
 //! Rust project, which in turn matched the scipy `make_interp_spline` used by
 //! both Python codebases.
+#![allow(dead_code)]
 
 use anyhow::{bail, Result};
 use rayon::prelude::*;
@@ -216,7 +217,6 @@ pub(crate) fn scale_field_sinc(
     // sample f32/f64 arithmetic is unchanged, keeping the output bit-identical
     // to the serial loop).
     let dsout_len = dsout.len();
-    let mut dsout = dsout;
     let chunk = 4096usize;
     // Sum of the per-chunk durations. Compared against this section's wall
     // time it separates "the gather is slow" from "the pool did not give the
@@ -241,7 +241,7 @@ pub(crate) fn scale_field_sinc(
             // serial loop; the lanes only overlap in execution.
             let mut j = 0usize;
             while j + 4 <= n {
-                let mut coord = [0.0f32; 4];
+                let mut coord = [0.0f64; 4];
                 let mut start = [0usize; 4];
                 let mut rowoff = [0usize; 4];
                 let mut adj = [0.0f64; 4];
@@ -266,25 +266,12 @@ pub(crate) fn scale_field_sinc(
                         // window stays in bounds; valid fields never reach the
                         // edge, and the Python original raised there (which
                         // its caller turned into a dropped field).
-                        coord[k] = (*interpolated_pixel_locs.get_unchecked(i) as f32)
-                            .max(half_taps_m1 as f32)
-                            .min((buf.len() - SINC_TAP_COUNT - half_taps_m1) as f32);
+                        coord[k] = interpolated_pixel_locs.get_unchecked(i)
+                            .max(half_taps_m1 as f64)
+                            .min((buf.len() - SINC_TAP_COUNT - half_taps_m1) as f64);
                         let coord_int = coord[k] as usize;
-                        let frac = coord[k] - coord_int as f32;
-
-                        // Fractional phase. 7.4.0 replaced 7.3.0's blend of
-                        // the two adjacent phase rows with the nearest single
-                        // row -- `int(frac * sinc_phase_count + np.float32(0.5))`
-                        // -- on the reference's own reading that 2**16 phases
-                        // is "far below float32 precision ... for no change in
-                        // output". `alpha` is pinned to 0 rather than dropping
-                        // the gather's second row: the blend is then exactly
-                        // `w0`, so the arithmetic is the reference's and the
-                        // lane plumbing is untouched. (`phase` is clamped to
-                        // the last tabulated row; the table's final row is a
-                        // duplicate of it, which is what lets 7.4.0 index
-                        // `sinc_lut[65536]` at all.)
-                        let phase_pos = frac * SINC_PHASE_COUNT as f32 + 0.5;
+                        let frac = coord[k] - coord_int as f64;
+                        let phase_pos = frac * SINC_PHASE_COUNT as f64;
                         let phase = (phase_pos as usize).min(SINC_PHASE_COUNT - 1);
                         rowoff[k] = phase * SINC_TAP_COUNT;
                         start[k] = coord_int - half_taps_m1;
@@ -320,16 +307,12 @@ pub(crate) fn scale_field_sinc(
                 // the interior so the 16-tap window stays in bounds; valid
                 // fields never reach the edge, and the Python original raised
                 // there (which its caller turned into a dropped field).
-                let coord = (interpolated_pixel_locs[i] as f32)
-                    .max(half_taps_m1 as f32)
-                    .min((buf.len() - SINC_TAP_COUNT - half_taps_m1) as f32);
+                let coord = interpolated_pixel_locs[i]
+                    .max(half_taps_m1 as f64)
+                    .min((buf.len() - SINC_TAP_COUNT - half_taps_m1) as f64);
                 let coord_int = coord as usize;
-                let frac = coord - coord_int as f32;
-
-                // Fractional phase: 7.4.0 selects the nearest tabulated row
-                // (`int(frac * sinc_phase_count + np.float32(0.5))`) instead of
-                // blending the two neighbours, so only that row is read.
-                let phase_pos = frac * SINC_PHASE_COUNT as f32 + 0.5;
+                let frac = coord - coord_int as f64;
+                let phase_pos = frac * SINC_PHASE_COUNT as f64;
                 let phase = (phase_pos as usize).min(SINC_PHASE_COUNT - 1);
                 let base = phase * SINC_TAP_COUNT;
 
@@ -499,7 +482,7 @@ fn make_interp_spline<const K: usize>(
 pub(crate) fn eval_spline_at<const K: usize>(
     t: &[f64],
     c: &[f64],
-    nt: usize,
+    _nt: usize,
     span: usize,
     x: f64,
 ) -> (f64, f64) {
@@ -758,6 +741,271 @@ fn solve_dense(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Result<Vec<f64>> {
         x[i] = sum / a[i][i];
     }
     Ok(x)
+}
+
+
+// ============================================================================
+// ld-decode 8.0: piecewise-polynomial wow spline + scale_spline
+// ============================================================================
+
+/// Piecewise polynomial spline in scipy PPoly layout: `coeffs[m][j]`
+/// multiplies `(x - breaks[j]) ** (k - m)` on interval `j`.
+#[derive(Clone)]
+pub(crate) struct PPoly {
+    pub breaks: Vec<f64>,
+    pub coeffs: Vec<Vec<f64>>,
+}
+
+/// FITPACK `_deBoor_D` for derivative order m (0..=k).
+fn bspline_deriv_basis(t: &[f64], x: f64, k: usize, ell: usize, m: usize) -> [f64; 4] {
+    let mut wrk = [0.0f64; 8];
+    crate::spec::deboor_d(t, x, k, ell as i64, m, &mut wrk);
+    let mut out = [0.0f64; 4];
+    out[..=k].copy_from_slice(&wrk[..=k]);
+    out
+}
+
+/// Build the scipy-`spline_pieces` PPoly representation from an interpolating
+/// B-spline `(t, c)` of degree k: breaks are the interior k-fold knots, and
+/// `coeffs[k-m][j] = spl(left, m)/m!` with FITPACK derivative evaluation.
+pub(crate) fn spline_pieces_from_bspline(t: &[f64], c: &[f64], k: usize) -> PPoly {
+    let nt = t.len() - k - 1;
+    let breaks: Vec<f64> = t[k..t.len() - k].to_vec();
+    assert!(breaks.len() >= 2, "spline needs at least one interval");
+    let nleft = breaks.len() - 1;
+    let mut coeffs = vec![vec![0.0f64; nleft]; k + 1];
+    let mut factorial = 1.0f64;
+    for m in 0..=k {
+        if m > 0 {
+            factorial *= m as f64;
+        }
+        for (j, &left) in breaks[..nleft].iter().enumerate() {
+            let span = bspline_find_span(t, k, nt, left);
+            let wrk = bspline_deriv_basis(t, left, k, span, m);
+            let mut value = 0.0f64;
+            for a in 0..=k {
+                value += c[span - k + a] * wrk[a];
+            }
+            coeffs[k - m][j] = value / factorial;
+        }
+    }
+    PPoly { breaks, coeffs }
+}
+
+/// Value and slope of a linear PPoly at `x`, updating interval `j`.
+#[inline]
+fn ppoly_linear_at(pp: &PPoly, x: f64, j: &mut usize) -> (f64, f64) {
+    let last = pp.breaks.len() - 2;
+    while *j < last && x >= pp.breaks[*j + 1] {
+        *j += 1;
+    }
+    while *j > 0 && x < pp.breaks[*j] {
+        *j -= 1;
+    }
+    let c0 = pp.coeffs[0][*j];
+    let c1 = pp.coeffs[1][*j];
+    // Numba contracts this multiply-add into an FMA even without fastmath.
+    (c0.mul_add(x - pp.breaks[*j], c1), c0)
+}
+
+/// Value and slope of a general PPoly at `x`, updating interval `j`.
+#[inline]
+fn ppoly_general_at(pp: &PPoly, x: f64, j: &mut usize) -> (f64, f64) {
+    let k = pp.coeffs.len() - 1;
+    let last = pp.breaks.len() - 2;
+    while *j < last && x >= pp.breaks[*j + 1] {
+        *j += 1;
+    }
+    while *j > 0 && x < pp.breaks[*j] {
+        *j -= 1;
+    }
+    let dx = x - pp.breaks[*j];
+    let mut v = pp.coeffs[0][*j];
+    let mut d = k as f64 * pp.coeffs[0][*j];
+    for m in 1..=k {
+        v = v.mul_add(dx, pp.coeffs[m][*j]);
+        if m < k {
+            d = d.mul_add(dx, (k - m) as f64 * pp.coeffs[m][*j]);
+        }
+    }
+    (v, d)
+}
+
+#[inline]
+fn ppoly_at(pp: &PPoly, x: f64, j: &mut usize) -> (f64, f64) {
+    if pp.coeffs.len() == 2 {
+        ppoly_linear_at(pp, x, j)
+    } else {
+        ppoly_general_at(pp, x, j)
+    }
+}
+
+/// Port of `dsp._piecewise_poly_eval`: value and slope over `xq`.
+fn piecewise_poly_eval(pp: &PPoly, xq: &[f64], values: &mut [f64], slopes: &mut [f64]) {
+    let mut j = 0usize;
+    for i in 0..xq.len() {
+        let (v, d) = ppoly_at(pp, xq[i], &mut j);
+        values[i] = v;
+        slopes[i] = d;
+    }
+}
+
+/// Port of `dsp._counted_median`.
+fn counted_median(values: &[f64], counts: &[usize], total: usize) -> f64 {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+    let lo_rank = (total - 1) / 2;
+    let hi_rank = total / 2;
+    let mut lo = values[order[0]];
+    let mut hi = lo;
+    let mut seen = 0usize;
+    let mut found_lo = false;
+    for &idx in &order {
+        seen += counts[idx];
+        if !found_lo && seen > lo_rank {
+            lo = values[idx];
+            found_lo = true;
+        }
+        if seen > hi_rank {
+            hi = values[idx];
+            break;
+        }
+    }
+    if lo_rank == hi_rank {
+        lo
+    } else {
+        (lo + hi) / 2.0
+    }
+}
+
+/// Port of `dsp._wow_median_mad`.
+pub(crate) fn wow_median_mad(pp: &PPoly, xq: &[f64]) -> (f64, f64) {
+    let n = xq.len();
+    if pp.coeffs.len() == 2 {
+        let mut counts = vec![0usize; pp.coeffs[1].len()];
+        let mut j = 0usize;
+        let last = pp.breaks.len() - 2;
+        for &x in xq {
+            while j < last && x >= pp.breaks[j + 1] {
+                j += 1;
+            }
+            while j > 0 && x < pp.breaks[j] {
+                j -= 1;
+            }
+            counts[j] += 1;
+        }
+        let slopes = pp.coeffs[0].clone();
+        let median = counted_median(&slopes, &counts, n);
+        let dev: Vec<f64> = slopes.iter().map(|&s| (s - median).abs()).collect();
+        let mad = counted_median(&dev, &counts, n);
+        return (median, mad);
+    }
+    let mut values = vec![0.0f64; n];
+    let mut slopes = vec![0.0f64; n];
+    piecewise_poly_eval(pp, xq, &mut values, &mut slopes);
+    let median = median_f64(&mut slopes.clone());
+    let dev: Vec<f64> = slopes.iter().map(|&s| (s - median).abs()).collect();
+    let mad = median_f64(&mut dev.clone());
+    (median, mad)
+}
+
+/// Port of `dsp.scale_spline`: evaluate the wow spline as it is needed and
+/// resample `buf` at the resulting positions into `dsout`. `out_start` is the
+/// index in `xq`-space corresponding to `dsout[0]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scale_spline(
+    buf: &[f32],
+    dsout: &mut [f32],
+    out_start: usize,
+    xq: &[f64],
+    pp: &PPoly,
+    sinc_lut: &[f32],
+    samples_per_line: f64,
+    wow_level_adjust_smoothing: f32,
+    level_adjust_threshold: f64,
+) {
+    assert_eq!(sinc_lut.len(), (SINC_PHASE_COUNT + 1) * SINC_TAP_COUNT);
+    let n = xq.len();
+    assert!(n > 0);
+    let (median, mad) = wow_median_mad(pp, xq);
+    let threshold = if mad > 0.0 {
+        level_adjust_threshold * mad
+    } else {
+        0.001
+    };
+    let smooth = wow_level_adjust_smoothing > 0.0;
+    let mut alpha = 0.0f64;
+    let mut one_minus_alpha = 1.0f64;
+    if smooth {
+        alpha = 1.0 / (f64::from(wow_level_adjust_smoothing) * samples_per_line);
+        one_minus_alpha = 1.0 - alpha;
+    }
+
+    let mut locs = vec![0.0f64; n];
+    let mut levels = vec![0.0f64; n];
+    if smooth {
+        piecewise_poly_eval(pp, xq, &mut locs, &mut levels);
+        for c in 0..n {
+            if (levels[c] - median).abs() > threshold {
+                levels[c] = median;
+            }
+        }
+        let mut level_prev = 0.0f64;
+        for c in 0..n {
+            if c > 0 {
+                levels[c] = alpha * levels[c] + one_minus_alpha * level_prev;
+            }
+            level_prev = levels[c];
+        }
+    }
+
+    let end = (out_start + dsout.len()).min(n);
+    let mut j = 0usize;
+    if !smooth {
+        for c in 0..out_start.min(n) {
+            let _ = ppoly_at(pp, xq[c], &mut j);
+        }
+    }
+    let half_taps_m1 = (SINC_TAP_COUNT / 2) - 1;
+    for (jj, out) in dsout.iter_mut().enumerate() {
+        let c = out_start + jj;
+        if c >= end {
+            *out = 0.0;
+            continue;
+        }
+        let (coord, raw_slope) = if smooth {
+            (locs[c], levels[c])
+        } else {
+            let (v, d) = ppoly_at(pp, xq[c], &mut j);
+            let level = if (d - median).abs() > threshold {
+                median
+            } else {
+                d
+            };
+            (v, level)
+        };
+        let coord_int = coord as i64;
+        let frac = coord - coord_int as f64;
+        let phase_pos = frac * SINC_PHASE_COUNT as f64;
+        let phase_start = (phase_pos as usize).min(SINC_PHASE_COUNT - 1);
+        let phase_alpha = (phase_pos - phase_start as f64) as f32;
+        let w_start = &sinc_lut
+            [phase_start * SINC_TAP_COUNT..phase_start * SINC_TAP_COUNT + SINC_TAP_COUNT];
+        let w_end = &sinc_lut[(phase_start + 1) * SINC_TAP_COUNT
+            ..(phase_start + 1) * SINC_TAP_COUNT + SINC_TAP_COUNT];
+        let start = coord_int - half_taps_m1 as i64;
+        let mut result = 0.0f64;
+        let clamped = start.max(0).min((buf.len() - SINC_TAP_COUNT) as i64) as usize;
+        for t in 0..SINC_TAP_COUNT {
+            let ws = w_start[t];
+            // Numba compiles the reference loop with fastmath, contracting
+            // ws + phase_alpha * (w_end - ws) into a single f32 FMA.
+            let weight = phase_alpha.mul_add(w_end[t] - ws, ws);
+            let product = buf[clamped + t] * weight;
+            result += f64::from(product);
+        }
+        *out = (raw_slope * result) as f32;
+    }
 }
 
 /// Convenience: the kaiser sinc LUT, built once and cached.

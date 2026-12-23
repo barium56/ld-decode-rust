@@ -289,6 +289,7 @@ fn special_mul(fwd: bool, v: C, w: C) -> C {
 }
 
 /// `cfftp8::exec_`, `l1 == 1` / `ido == 1` form: no twiddles.
+#[allow(unused_mut)]
 fn butterfly8_plain(fwd: bool, v: &[C; 8]) -> [C; 8] {
     let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7);
     a1 = add(v[1], v[5]);

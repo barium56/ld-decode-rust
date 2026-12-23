@@ -1,5 +1,6 @@
-//! ld-decode command line interface: decode raw RF Laserdisc captures (NTSC)
-//! to a `.tbc` picture plus `.tbc.json` sidecar.
+//! ld-decode command line interface, following the ld-decode 8.0 `main.py`
+//! options and defaults. CVBS output is the default (like 8.0); `--tbc`
+//! selects the legacy `.tbc`/`.tbc.db`/`.pcm`/`.efm` outputs.
 
 mod async_db;
 mod async_writer;
@@ -20,43 +21,88 @@ static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
-use ld_decode::{ColorSystem, DecodeRequest, Decoder, DecoderSpec, ScannedField, BLOCKSIZE};
+use ld_decode::{
+    ColorSystem, DecodeRequest, Decoder, DecoderSpec, EfmConfMode, EfmDemodKind,
+    MtfServoReference, ScannedField, WowInterpolation, BLOCKSIZE,
+};
 use reader::DecodeReader;
 use writer::DecodeWriter;
 
 #[derive(Parser)]
 #[command(
     name = "ld-decode",
-    about = "Decode raw RF Laserdisc captures (NTSC) into a TBC picture and JSON metadata"
+    about = "Extracts audio and video from raw RF laserdisc captures (ld-decode 8.0 options)",
+    disable_version_flag = true
 )]
 struct Args {
     /// Source file (.lds, .s16, .r16, .rf, .r30, .ldf, .flac); "-" reads
     /// stdin (needs --format; --start/--seek can only skip forward there)
     infile: String,
-    /// Base name for the output .tbc and .tbc.json files; "-" streams the
-    /// .tbc picture to stdout (sidecar outputs are then disabled)
+    /// Base name for the output files (<out>.cvbs/.meta/... by default,
+    /// <out>.tbc/.tbc.db/.pcm/.efm with --tbc); "-" streams the .tbc picture
+    /// to stdout (sidecar outputs are then disabled)
     outfile: String,
+    /// print the version and exit
+    #[arg(short = 'v', long = "version")]
+    version: bool,
     /// Input sample format; default: inferred from the file extension
     #[arg(long, value_enum)]
     format: Option<reader::SampleFormat>,
-    /// Input sample rate in MHz (default: the rate in the .flac/.ldf
-    /// metadata, read as kHz = MHz, else 40)
-    #[arg(long)]
+    /// RF sampling frequency in source file (default is 40MHz); FREQ is MHz,
+    /// or a number with suffix Hz/kHz/MHz/GHz/fSC/fSCPAL
+    #[arg(
+        long = "frequency",
+        short = 'f',
+        visible_alias = "inputfreq",
+        value_parser = parse_frequency,
+        value_name = "FREQ"
+    )]
     inputfreq: Option<f64>,
     /// MTF compensation multiplier
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long = "MTF", short = 'm', visible_alias = "mtf", default_value_t = 1.0)]
     mtf: f64,
     /// MTF compensation offset
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(
+        long = "MTF_offset",
+        visible_aliases = ["mtf-offset", "mtf_offset"],
+        default_value_t = 0.0
+    )]
     mtf_offset: f64,
+    /// Do not adapt the MTF level from the 2T pulse (the readout MTF model)
+    #[arg(long = "no_mtf_servo", alias = "no-mtf-servo")]
+    no_mtf_servo: bool,
+    /// What the PAL MTF level servo holds: 'staircase' or '2t' (default)
+    #[arg(long = "mtf_servo_reference", alias = "mtf-servo-reference", value_enum)]
+    mtf_servo_reference: Option<MtfServoReferenceArg>,
+    /// Decode this many extra frames in a look-ahead pass to calibrate
+    /// discardable warm-up fields (0 disables; default 0)
+    #[arg(long = "calibration_frames", alias = "calibration-frames", default_value_t = 0)]
+    calibration_frames: i64,
     /// Disable automatic gain control
-    #[arg(long)]
+    #[arg(long = "noAGC", visible_aliases = ["no-agc", "no_agc"])]
     no_agc: bool,
     /// Disable dropout detection
-    #[arg(long)]
+    #[arg(long = "noDOD", visible_aliases = ["no-dod", "no_dod"])]
     no_dod: bool,
-    /// Notch filter on decoded video to reduce colour 'wobble'
-    #[arg(long)]
+    /// Write the legacy .tbc/.tbc.db video output instead of CVBS
+    #[arg(long = "tbc", overrides_with = "cvbs")]
+    tbc: bool,
+    /// Write spec-compliant CVBS output (<out>.cvbs/.meta and spec WAV audio; this is the default)
+    #[arg(long = "cvbs", overrides_with = "tbc")]
+    cvbs: bool,
+    /// Sample encoding preset for CVBS output (default: CVBS_U10_4FSC for PAL, CVBS_U16_4FSC for NTSC)
+    #[arg(long = "cvbs-encoding", value_enum)]
+    cvbs_encoding: Option<CvbsEncodingArg>,
+    /// Keep the decoder's own line origin in CVBS output, as written before frames were 0H-aligned (NTSC 0H 0.3-1.9 samples after sample 0), for readers built to that layout; not spec compliant, and noted in the .meta capture_notes
+    #[arg(long = "cvbs-legacy-origin")]
+    cvbs_legacy_origin: bool,
+    /// Notch filter on decoded video to reduce colour 'wobble' (NTSC only)
+    #[arg(
+        long = "NTSC_color_notch_filter",
+        short = 'N',
+        visible_aliases = ["ntsc-color-notch", "ntsc_color_notch"],
+        hide = true
+    )]
     ntsc_color_notch: bool,
     /// Use lower-bandwidth (lowband) decode settings
     #[arg(long)]
@@ -64,18 +110,15 @@ struct Args {
     /// Run the FM demodulator on an OpenCL device (the driver's OpenCL
     /// runtime, loaded at start-up), with the reference's arithmetic: ducc's
     /// FFT plan and a port of the UCRT `atan2` run on the device, so the output
-    /// is byte-identical to the CPU kernel -- and therefore to Python 7.4.0.
+    /// is byte-identical to the CPU kernel -- and therefore to Python 8.0.
     #[arg(long)]
     gpu: bool,
-    /// Run the *fast* GPU demodulator instead: a Stockham FFT and the device's
-    /// `atan2`. About 5% quicker than --gpu on a full disc (1390 -> 1320 s for
-    /// 168 566 fields) and not byte-identical (measured: 1 LSB on one pixel per
-    /// ~25 GB of `.tbc`, with `.pcm`/`.efm`/`.tbc.json` identical). See
-    /// --gpu-precision and `LD_GPU_CHECK`.
+    /// Run the *fast* GPU demodulator instead (Stockham FFT and the device's
+    /// `atan2`; not byte-identical)
     #[arg(long)]
     gpu_fast: bool,
-    /// Precision of --gpu-fast: `double` (default) or `single` (faster on
-    /// consumer GPUs, further from the reference). --gpu is always double.
+    /// Precision of --gpu-fast: `double` (default) or `single`. --gpu is
+    /// always double.
     #[arg(long, value_enum)]
     gpu_precision: Option<GpuPrecision>,
     /// Source is in NTSC-J format (IRE 0 black): `black16bIre` stays at the
@@ -83,74 +126,314 @@ struct Args {
     #[arg(long = "NTSCJ", short = 'j', visible_aliases = ["ntscj", "ntsc-j"])]
     ntscj: bool,
     /// Source is PAL (625/25): pilot-based lineloc refinement, 312/313-line
-    /// fields, burst-phase field numbering and the PAL filter bank, byte-exact
-    /// against the Python reference.
+    /// fields, burst-phase field numbering and the PAL filter bank.
     #[arg(long = "PAL", short = 'p', visible_aliases = ["pal"])]
     pal: bool,
-    /// De-emphasis strength multiplier
-    #[arg(long, default_value_t = 1.0)]
-    deemp_str: f64,
-    /// De-emphasis time constants in usec: high,low (defaults kept when omitted)
-    #[arg(long, value_delimiter = ',', num_args = 1..=2)]
+    /// Source is NTSC (default; cannot be combined with --PAL)
+    #[arg(long = "NTSC", short = 'n', visible_aliases = ["ntsc"])]
+    ntsc: bool,
+    /// De-emphasis strength multiplier (default: NTSC 0.96, PAL 1.0; giving
+    /// one disarms the burst inverse-MTF chroma servo)
+    #[arg(long = "deemp_strength", alias = "deemp-str")]
+    deemp_strength: Option<f64>,
+    /// De-emphasis low frequency (usec; default kept when omitted)
+    #[arg(long = "deemp_low", default_value_t = 0.0)]
+    deemp_low: f64,
+    /// De-emphasis high frequency (usec; default kept when omitted)
+    #[arg(long = "deemp_high", default_value_t = 0.0)]
+    deemp_high: f64,
+    /// Legacy alias: de-emphasis time constants as high,low (Rust 7.4 CLI)
+    #[arg(long, value_delimiter = ',', num_args = 1..=2, hide = true)]
     deemp: Vec<f64>,
-    /// Rough jump to frame n of the capture (each frame is 2 fields; 0 = start)
-    #[arg(long, short = 's', default_value_t = 0)]
-    start: u64,
-    /// Limit the decode to this many frames (each frame is 2 fields)
-    #[arg(long, short = 'l')]
-    length: Option<u64>,
-    /// Seek to a specific frame number (needs VBI frame codes on the disc)
-    #[arg(long, short = 'S')]
-    seek: Option<i64>,
+    /// Rough jump to frame n of capture (float; default 0)
+    #[arg(long, short = 's', default_value_t = 0.0)]
+    start: f64,
+    /// Absolute input sample location to start decoding at (-1 = off)
+    #[arg(long = "start_fileloc", default_value_t = -1.0)]
+    start_fileloc: f64,
+    /// Limit length to n frames (default 110000)
+    #[arg(long, short = 'l', default_value_t = 110000)]
+    length: u64,
+    /// Seek to frame n of capture (-1 = off)
+    #[arg(long, short = 'S', default_value_t = -1)]
+    seek: i64,
+    /// Keep decoding past the lead-out mark instead of stopping
+    #[arg(long = "ignoreleadout", alias = "ignore-leadout")]
+    ignoreleadout: bool,
     /// Disable EFM (digital audio) output
-    #[arg(long)]
+    #[arg(long = "noEFM", visible_aliases = ["no-efm", "no_efm"])]
     no_efm: bool,
+    /// Write the raw pre-TBC EFM waveform to <outfile>.prefm
+    #[arg(long = "preEFM", alias = "pre-efm")]
+    pre_efm: bool,
+    /// Time-base-correct the EFM waveform onto the video line grid
+    #[arg(long = "tbc_efm", alias = "tbc-efm")]
+    tbc_efm: bool,
+    /// EFM demodulator: timing (default) or pll
+    #[arg(long = "efm_demod", alias = "efm-demod", value_enum, default_value = "timing")]
+    efm_demod: EfmDemodArg,
+    /// EFM confidence packing: auto (default), on or off
+    #[arg(long = "efm_conf", alias = "efm-conf", value_enum, default_value = "auto")]
+    efm_conf: EfmConfArg,
+    /// Adaptive equaliser tap count for the EFM timing demodulator
+    #[arg(long = "efm_eq_taps", alias = "efm-eq-taps", default_value_t = 0)]
+    efm_eq_taps: usize,
     /// Disable analog audio decoding
-    #[arg(long, alias = "disable-analogue-audio")]
+    #[arg(
+        long = "disable_analog_audio",
+        visible_aliases = ["disable-analogue-audio", "disable_analogue_audio", "daa"]
+    )]
     disable_analog_audio: bool,
-    /// Number of demodulation worker threads (default: 1.25x the physical
-    /// cores = 5/8 of the logical count). The serial tail's parallel sections
-    /// get a quarter of this; `LD_PF_POOL` overrides the split.
-    #[arg(long, short = 't', default_value_t = default_threads())]
+    /// Analog audio output sample rate in Hz (default 44100)
+    #[arg(long = "analog_audio_frequency", default_value_t = 44100)]
+    analog_audio_frequency: i64,
+    /// NTSC only: lock analog audio to line timing (2.8 samples/line,
+    /// ~44055.944 Hz); ignored with a warning on PAL
+    #[arg(long = "ntsc_audio_rate")]
+    ntsc_audio_rate: bool,
+    /// Enable AC3 audio decoding (NTSC only; not ported)
+    #[arg(long = "AC3", alias = "ac3")]
+    ac3: bool,
+    /// Smoothing applied to the wow level adjustment (0 disables)
+    #[arg(long = "wow_level_adjust_smoothing", default_value_t = 0.0)]
+    wow_level_adjust_smoothing: f32,
+    /// Wow interpolation method: linear (default), quadratic or cubic
+    #[arg(long = "wow_interpolation_method", value_enum, default_value = "linear")]
+    wow_interpolation_method: WowInterpArg,
+    /// Video band-pass filter low edge (FREQ, converted to Hz)
+    #[arg(long = "video_bpf_low", value_parser = parse_frequency, value_name = "FREQ")]
+    video_bpf_low: Option<f64>,
+    /// Video band-pass filter high edge (FREQ, converted to Hz)
+    #[arg(long = "video_bpf_high", value_parser = parse_frequency, value_name = "FREQ")]
+    video_bpf_high: Option<f64>,
+    /// Video low-pass filter frequency (FREQ, converted to Hz)
+    #[arg(long = "video_lpf", value_parser = parse_frequency, value_name = "FREQ")]
+    video_lpf: Option<f64>,
+    /// Video low-pass filter order (>= 1; -1 keeps the default)
+    #[arg(long = "video_lpf_order", default_value_t = -1)]
+    video_lpf_order: i64,
+    /// Analog audio filter width (FREQ, converted to Hz)
+    #[arg(long = "audio_filterwidth", value_parser = parse_frequency, value_name = "FREQ")]
+    audio_filterwidth: Option<f64>,
+    /// Do not let the burst set the inverse-MTF chroma strength (also disarms
+    /// the auto de-emphasis strength servo)
+    #[arg(long = "no_auto_chroma", alias = "no-auto-chroma")]
+    no_auto_chroma: bool,
+    /// Do not run the chroma differential-gain/phase servo
+    #[arg(long = "no_chroma_dg", alias = "no-chroma-dg")]
+    no_chroma_dg: bool,
+    /// Scale luminance so the VITS white bar reads 100 IRE (not ported)
+    #[arg(long = "vits_white_level", alias = "vits-white-level")]
+    vits_white_level: bool,
+    /// Enable additional VITS metrics (not ported)
+    #[arg(long = "verboseVITS", alias = "verbose-vits")]
+    verbose_vits: bool,
+    /// Write the input portion being decoded to a .ldf (not ported)
+    #[arg(long = "write-test-ldf", value_name = "OUTPUT.LDF")]
+    write_test_ldf: Option<String>,
+    /// Write the intermediate RF TBC data (not ported)
+    #[arg(long = "RF_TBC", alias = "rf-tbc")]
+    rf_tbc: bool,
+    /// Automatic RF echo cancellation (not ported)
+    #[arg(long = "rf_echo_cancel")]
+    rf_echo_cancel: bool,
+    /// Manual RF echo taps as delay:amplitude pairs (not ported)
+    #[arg(long = "rf_echo", default_value = "")]
+    rf_echo: String,
+    /// PAL V4300D coherent clock-spur subtract (not ported)
+    #[arg(long = "V4300D_coherent_subtract")]
+    v4300d_coherent_subtract: bool,
+    /// Legacy alias for --V4300D_coherent_subtract (not ported)
+    #[arg(long = "V4300D_notch_filter", short = 'V')]
+    v4300d_notch_filter: bool,
+    /// Obsolete no-video defer switch (accepted; no effect)
+    #[arg(long = "V4300D_no_defer")]
+    v4300d_no_defer: bool,
+    /// NTSC AC3 carrier canceller (not ported)
+    #[arg(long = "audio_carrier_cancel")]
+    audio_carrier_cancel: bool,
+    /// Process demodulation on the worker threads only (disables speculative
+    /// field jobs with -t > 1, matching rev8)
+    #[arg(long = "demod-threads-only")]
+    demod_threads_only: bool,
+    /// Opt in to tolerant speculative field handling with -t > 1: accept
+    /// dead-band tracking trims on in-flight fields, as ld-decode 8.0 does by
+    /// default (default here: decode fields with current parameters)
+    #[arg(long = "tolerant-speculation")]
+    tolerant_speculation: bool,
+    /// Require exact parameter matches for speculative field work (default;
+    /// overrides --tolerant-speculation)
+    #[arg(long = "exact-speculation")]
+    exact_speculation: bool,
+    /// Enable line_profiler (accepted; no effect)
+    #[arg(long = "use_profiler")]
+    use_profiler: bool,
+    /// Number of demodulation worker threads (0 = auto from physical cores:
+    /// min(max(cores - 2, 1), 10))
+    #[arg(long, short = 't', default_value_t = 0)]
     threads: usize,
 }
 
-/// Default demod thread count: half the logical cores (8 on a 16-thread box,
-/// i.e. one per physical core). The demod pool and the serial tail's
-/// data-parallel sections overlap, so the split between them matters more than
-/// the total — and the ideal split moves with how much work the tail has. It
-/// was three quarters of the cores when the tail still carried the EFM PLL
-/// inline; after that was offloaded, `half plus one` won: measured `-l 5000` on
-/// a 16-thread box, 2 rounds each — `-t 9` 38.29/38.20, `-t 10` 37.87/37.65,
-/// `-t 8` 37.18/36.95, `-t 12` 36.19/35.40 (the old default).
-///
-/// Re-swept after the 4-lane `atan2` cut took most of the pool's non-FFT work
-/// out: with the pool no longer the binding side, the ninth thread is pure SMT
-/// contention. `-l 2000`, 3 rounds — `-t 8` 46.81/46.95, `-t 9` 46.48/46.87,
-/// `-t 10` 45.67/45.29; then `-l 5000`, 2 rounds — `-t 8` 47.10/47.15,
-/// `-t 9` 46.81/47.07; and 4 further `-l 2000` rounds — `-t 8`
-/// 46.77/46.79/47.04/46.83 against `-t 9` 46.93/46.64/46.54/46.67. Small but
-/// consistent, and `-t 8` has the tighter spread. Output is byte-identical
-/// across the two (`-l 5000`, both rounds, .tbc/.pcm/.efm).
-///
-/// Re-swept once more (2026-09-23) after the in-place batched inverse FFTs and
-/// the engine-independence fix cut the pool's per-worker memory traffic, which
-/// is what had made a second thread per core lose before. Two env-only sweeps
-/// (each config's own round evidence, `-l 1000`): a first screen gave base
-/// `-t 8` 45.67/46.20 against `-t 10` 47.67/47.77 and `-t 6` 41.30/41.39; the
-/// upward screen gave 49.93/47.58, 48.61/47.66, 47.68/47.06, 45.74/44.67 and
-/// 42.45/42.15 for `-t` 10/11/12/13/14 against a per-round base of 49.24/45.57.
-/// So the optimum moved to **1.25x the physical cores** (`-t 10` here = 8
-/// physical + 2 SMT siblings), and beyond it the trend is monotonically worse,
-/// as the SMT contention model predicts. Re-sweep after any change that moves
-/// the pool's balance or its memory traffic.
-fn default_threads() -> usize {
-    // `available_parallelism` is the LOGICAL count, so the physical-core
-    // estimate is its half; the measured optimum fills a quarter of the SMT
-    // siblings on top, i.e. logical * 5 / 8 (10 on a 16-thread box, 5 on 8).
-    std::thread::available_parallelism()
-        .map(|n| ((n.get() * 5) / 8).max(2))
-        .unwrap_or(4)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum EfmDemodArg {
+    #[value(name = "pll")]
+    Pll,
+    #[value(name = "timing")]
+    Timing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum EfmConfArg {
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "on")]
+    On,
+    #[value(name = "off")]
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum MtfServoReferenceArg {
+    #[value(name = "staircase")]
+    Staircase,
+    #[value(name = "2t")]
+    TwoT,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum WowInterpArg {
+    Linear,
+    Quadratic,
+    Cubic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CvbsEncodingArg {
+    #[value(name = "CVBS_U10_4FSC")]
+    U10,
+    #[value(name = "CVBS_U16_4FSC")]
+    U16,
+}
+
+/// Port of `fileio.parse_frequency`: a bare number is MHz; suffixes are
+/// case-insensitive Hz/kHz/MHz/GHz/fSC/fSCPAL. Returns MHz.
+fn parse_frequency(string: &str) -> std::result::Result<f64, String> {
+    const SUFFIXES: [(&str, f64); 6] = [
+        ("ghz", 1.0e9),
+        ("mhz", 1.0e6),
+        ("khz", 1.0e3),
+        ("hz", 1.0),
+        ("fsc", 315.0e6 / 88.0),
+        ("fscpal", (283.75 * 15625.0) + 25.0),
+    ];
+    let lower = string.to_ascii_lowercase();
+    let mut mult = 1.0e6;
+    let mut num = string;
+    for (suffix, m) in SUFFIXES {
+        if lower.ends_with(suffix) {
+            mult = m;
+            num = &string[..string.len() - suffix.len()];
+            break;
+        }
+    }
+    let value: f64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid frequency '{string}'"))?;
+    Ok((mult * value) / 1.0e6)
+}
+
+/// Reference 8.0 default thread count: physical cores minus two (at least one,
+/// at most ten). The logical count is the fallback when the topology is not
+/// exposed, matching `physical_cpu_count` in the reference.
+fn auto_threads() -> usize {
+    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let physical = physical_cpu_count().unwrap_or(logical);
+    physical.saturating_sub(2).clamp(1, 10)
+}
+
+#[cfg(target_os = "windows")]
+fn physical_cpu_count() -> Option<usize> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship_type: u32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
+    }
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let mut len = 0u32;
+    unsafe {
+        GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len);
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        if GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len) == 0 {
+            return None;
+        }
+        let mut count = 0usize;
+        let mut off = 0usize;
+        while off + 8 <= len as usize {
+            let relationship = u32::from_ne_bytes(buf[off..off + 4].try_into().ok()?);
+            let size = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().ok()?) as usize;
+            if size < 8 || off + size > len as usize {
+                return None;
+            }
+            if relationship == RELATION_PROCESSOR_CORE {
+                count += 1;
+            }
+            off += size;
+        }
+        (count > 0).then_some(count)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn physical_cpu_count() -> Option<usize> {
+    // Port of the reference `read_sibling_lists` / `count_cores`: distinct
+    // `thread_siblings_list` sets under the CPU topology are physical cores.
+    use std::collections::BTreeSet;
+    let mut cores: BTreeSet<Vec<u32>> = BTreeSet::new();
+    for entry in std::fs::read_dir("/sys/devices/system/cpu").ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(suffix) = name.strip_prefix("cpu") else { continue };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(
+            entry.path().join("topology/thread_siblings_list"),
+        ) else {
+            continue;
+        };
+        let mut cpus = Vec::new();
+        for part in text.trim().split(',') {
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((lo, hi)) = part.split_once('-') {
+                let lo: u32 = lo.trim().parse().ok()?;
+                let hi: u32 = hi.trim().parse().ok()?;
+                cpus.extend(lo..=hi);
+            } else {
+                cpus.push(part.trim().parse().ok()?);
+            }
+        }
+        if !cpus.is_empty() {
+            cpus.sort_unstable();
+            cpus.dedup();
+            cores.insert(cpus);
+        }
+    }
+    (!cores.is_empty()).then_some(cores.len())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn physical_cpu_count() -> Option<usize> {
+    None
 }
 
 /// tracing writer that appends every line to the installed `.log` file (see
@@ -176,6 +459,155 @@ impl std::io::Write for LogFileSink {
     }
 }
 
+/// Local-time timestamp (`YYYY-MM-DD HH:MM:SS,mmm`) for the terminal and
+/// `.log` layers, matching the reference Python `logging.Formatter`'s local
+/// `%(asctime)s` (the default tracing timer prints UTC).
+#[derive(Clone, Copy, Debug)]
+struct LocalTimer;
+
+impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
+    fn format_time(
+        &self,
+        w: &mut tracing_subscriber::fmt::format::Writer<'_>,
+    ) -> std::fmt::Result {
+        let (year, month, day, hour, minute, second, millis) = local_clock();
+        write!(
+            w,
+            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02},{millis:03}"
+        )
+    }
+}
+
+/// `(year, month, day, hour, minute, second, millisecond)` in local time.
+#[cfg(target_os = "windows")]
+fn local_clock() -> (i32, u32, u32, u32, u32, u32, u32) {
+    #[repr(C)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTime);
+    }
+    let mut st = SystemTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    (
+        st.year as i32,
+        st.month as u32,
+        st.day as u32,
+        st.hour as u32,
+        st.minute as u32,
+        st.second as u32,
+        st.milliseconds as u32,
+    )
+}
+
+#[cfg(unix)]
+fn local_clock() -> (i32, u32, u32, u32, u32, u32, u32) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[repr(C)]
+    struct Tm {
+        tm_sec: std::ffi::c_int,
+        tm_min: std::ffi::c_int,
+        tm_hour: std::ffi::c_int,
+        tm_mday: std::ffi::c_int,
+        tm_mon: std::ffi::c_int,
+        tm_year: std::ffi::c_int,
+        tm_wday: std::ffi::c_int,
+        tm_yday: std::ffi::c_int,
+        tm_isdst: std::ffi::c_int,
+        tm_gmtoff: std::ffi::c_long,
+        tm_zone: *const std::ffi::c_char,
+    }
+    extern "C" {
+        fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs() as i64;
+    let millis = now.subsec_millis();
+    let mut tm = Tm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: std::ptr::null(),
+    };
+    if unsafe { localtime_r(&secs, &mut tm) }.is_null() {
+        return utc_clock(secs, millis);
+    }
+    (
+        tm.tm_year + 1900,
+        (tm.tm_mon + 1) as u32,
+        tm.tm_mday as u32,
+        tm.tm_hour as u32,
+        tm.tm_min as u32,
+        tm.tm_sec as u32,
+        millis,
+    )
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+fn local_clock() -> (i32, u32, u32, u32, u32, u32, u32) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    utc_clock(now.as_secs() as i64, now.subsec_millis())
+}
+
+/// UTC fallback when the platform local-time lookup fails.
+#[cfg(not(target_os = "windows"))]
+fn utc_clock(secs: i64, millis: u32) -> (i32, u32, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (
+        y as i32,
+        m as u32,
+        d as u32,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+        millis,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum GpuPrecision {
     Single,
@@ -183,19 +615,97 @@ enum GpuPrecision {
 }
 
 fn main() -> Result<()> {
+    // Reference main(): `-v`/`--version` answers before argparse so the
+    // positionals are not demanded first (and it is listed in --help).
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args
+        .iter()
+        .skip(1)
+        .any(|a| a == "--version" || a == "-v")
+    {
+        println!("8.0.0");
+        return Ok(());
+    }
     // With no positional arguments, show the same usage text as `--help`
     // instead of reporting missing required arguments.
-    let args = if std::env::args_os().nth(1).is_none() {
+    let args = if raw_args.len() <= 1 {
         let mut help_args: Vec<_> = std::env::args_os().take(1).collect();
         help_args.push("--help".into());
         Args::parse_from(help_args)
     } else {
-        Args::parse()
+        Args::parse_from(raw_args)
+    };
+    if args.version {
+        println!("8.0.0");
+        return Ok(());
+    }
+
+    // Reference build_options(): these checks run before the file is opened
+    // or the log is created, and print the exact messages main.py prints.
+    if args.pal && (args.ntsc || args.ntscj) {
+        println!("ERROR: Can only be PAL or NTSC");
+        std::process::exit(1);
+    }
+    if args.pal && args.ac3 {
+        println!("ERROR: AC3 audio decoding is only supported for NTSC");
+        std::process::exit(1);
+    }
+    let pal = args.pal;
+    let mut analog_audio_freq = args.analog_audio_frequency as f64;
+    if args.ntsc_audio_rate {
+        if pal {
+            eprintln!(
+                "WARNING: --ntsc_audio_rate ignored for PAL (audio is already frame-locked at 44100hz)"
+            );
+        } else {
+            analog_audio_freq = -2.8;
+        }
+    }
+    // CVBS is the default output mode; `--tbc` selects the legacy
+    // `.tbc`/`.tbc.db` format, and `outfile == "-"` keeps streaming TBC.
+    // CVBS is the default; --cvbs is accepted for compatibility and --tbc
+    // selects the legacy output.
+    let output_cvbs = !args.tbc && args.outfile != "-";
+    let _ = args.cvbs;
+    let cvbs_black_level = if output_cvbs && args.ntscj { Some(240) } else { None };
+    if output_cvbs && !args.disable_analog_audio && analog_audio_freq != 0.0 {
+        analog_audio_freq = 48000.0;
+    }
+    let threads = if args.threads == 0 {
+        auto_threads()
+    } else {
+        args.threads
     };
 
-    // Mirror the terminal output into `<outfile>.log` (like the reference
-    // ld-decode). Opened before the tracing subscriber so every line of the
-    // run lands in the file; a failure only disables file logging.
+    // 8.0 features outside the ported `.tbc`/`.pcm`/`.efm`/`.tbc.db` scope are
+    // refused with a clear message instead of being silently ignored.
+    if args.ac3 {
+        anyhow::bail!("AC3 audio decoding is not yet ported to ld-decode-rust");
+    }
+    if args.rf_tbc {
+        anyhow::bail!("--RF_TBC is not yet ported to ld-decode-rust");
+    }
+    if args.write_test_ldf.is_some() {
+        anyhow::bail!("--write-test-ldf is not yet ported to ld-decode-rust");
+    }
+    if args.rf_echo_cancel || !args.rf_echo.is_empty() {
+        anyhow::bail!("RF echo cancellation (--rf_echo/--rf_echo_cancel) is not yet ported to ld-decode-rust");
+    }
+    if pal && (args.v4300d_coherent_subtract || args.v4300d_notch_filter) {
+        anyhow::bail!("PAL V4300D clock-spur filtering is not yet ported to ld-decode-rust");
+    }
+    if !pal && args.audio_carrier_cancel {
+        anyhow::bail!("--audio_carrier_cancel is not yet ported to ld-decode-rust");
+    }
+    if args.vits_white_level {
+        anyhow::bail!("the VITS white-level servo (--vits_white_level) is not yet ported to ld-decode-rust");
+    }
+    if args.verbose_vits {
+        anyhow::bail!("--verboseVITS is not yet ported to ld-decode-rust");
+    }
+
+    // Mirror the reference logging: terminal gets INFO+, `<outfile>.log`
+    // gets DEBUG+ so calibration diagnostics are kept.
     let outfile = args.outfile.clone();
     // `-` means the picture goes to stdout: no `<outfile>.*` sidecars exist
     // then, and the console log has to go to stderr so it cannot interleave
@@ -207,24 +717,41 @@ fn main() -> Result<()> {
         }
     }
 
-    let fmt = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false);
+    let terminal_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     if to_stdout {
-        fmt.with_writer(std::io::stderr).init();
+        tracing_subscriber::fmt()
+            .with_timer(LocalTimer)
+            .with_env_filter(terminal_filter)
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .init();
         ld_decode::teeprintln!(
-            "NOTE: outfile is \"-\": streaming the .tbc picture to stdout; .tbc.json/.pcm/.efm/.tbc.db and .log are disabled"
+            "NOTE: outfile is \"-\": streaming the .tbc picture to stdout; .pcm/.efm/.tbc.db and .log are disabled"
         );
     } else {
-        fmt.with_writer(tracing_subscriber::fmt::writer::Tee::new(
-            std::io::stdout,
-            LogFileWriter,
-        ))
-        .init();
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        use tracing_subscriber::Layer;
+        let terminal_layer = tracing_subscriber::fmt::layer()
+            .with_timer(LocalTimer)
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(std::io::stdout)
+            .with_filter(terminal_filter);
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_timer(LocalTimer)
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(LogFileWriter)
+            .with_filter(tracing_subscriber::EnvFilter::new("debug"));
+        tracing_subscriber::registry()
+            .with(terminal_layer)
+            .with(file_layer)
+            .init();
     }
+    tracing::debug!("ld-decode version {}", ld_decode::REFERENCE_VERSION);
 
     // Opened before the decoder spec is built: a .flac/.ldf header supplies
     // the input sample rate.
@@ -249,22 +776,86 @@ fn main() -> Result<()> {
     request.system = if args.pal { ColorSystem::Pal } else { ColorSystem::Ntsc };
     request.mtf_level = args.mtf;
     request.mtf_offset = args.mtf_offset;
+    request.tolerant_speculation = args.tolerant_speculation;
+    request.exact_speculation = args.exact_speculation;
+    request.demod_threads_only = args.demod_threads_only;
     request.use_agc = !args.no_agc;
     request.do_dod = !args.no_dod;
     request.ntsc_color_notch = args.ntsc_color_notch;
     request.lowband = args.lowband;
-    request.deemp_str = args.deemp_str;
-    if args.deemp.len() >= 1 {
-        request.deemp_coeff.0 = args.deemp[0];
+    request.deemp_str = args.deemp_strength;
+    request.deemp_coeff = (args.deemp_low, args.deemp_high);
+    if !args.deemp.is_empty() {
+        // Legacy 7.4 Rust CLI: --deemp high,low
+        if args.deemp_high == 0.0 {
+            request.deemp_coeff.1 = args.deemp[0];
+        }
+        if args.deemp.len() >= 2 && args.deemp_low == 0.0 {
+            request.deemp_coeff.0 = args.deemp[1];
+        }
     }
-    if args.deemp.len() >= 2 {
-        request.deemp_coeff.1 = args.deemp[1];
+    request.mtf_servo = !args.no_mtf_servo;
+    request.mtf_servo_reference = args.mtf_servo_reference.map(|r| match r {
+        MtfServoReferenceArg::Staircase => MtfServoReference::Staircase,
+        MtfServoReferenceArg::TwoT => MtfServoReference::TwoT,
+    });
+    request.auto_chroma = !args.no_auto_chroma;
+    request.auto_deemp = request.auto_chroma && args.deemp_strength.is_none();
+    request.chroma_dg = !args.no_chroma_dg;
+    request.calibration_frames = args.calibration_frames.max(0) as u64;
+    request.vits_white_level = args.vits_white_level;
+    request.ntsc_color_notch = !pal && args.ntsc_color_notch;
+    request.efm_demod = match args.efm_demod {
+        EfmDemodArg::Pll => EfmDemodKind::Pll,
+        EfmDemodArg::Timing => EfmDemodKind::Timing,
+    };
+    request.efm_conf = match args.efm_conf {
+        EfmConfArg::Auto => EfmConfMode::Auto,
+        EfmConfArg::On => EfmConfMode::On,
+        EfmConfArg::Off => EfmConfMode::Off,
+    };
+    request.efm_eq_taps = args.efm_eq_taps;
+    request.tbc_efm = args.tbc_efm;
+    request.output_cvbs = output_cvbs;
+    request.cvbs_encoding = if output_cvbs {
+        args.cvbs_encoding.map(|e| match e {
+            CvbsEncodingArg::U10 => ld_decode::CvbsEncoding::U10,
+            CvbsEncodingArg::U16 => ld_decode::CvbsEncoding::U16,
+        })
+    } else {
+        None
+    };
+    request.cvbs_legacy_origin = output_cvbs && args.cvbs_legacy_origin;
+    request.wow_level_adjust_smoothing = args.wow_level_adjust_smoothing;
+    request.wow_interpolation_method = match args.wow_interpolation_method {
+        WowInterpArg::Linear => WowInterpolation::Linear,
+        WowInterpArg::Quadratic => WowInterpolation::Quadratic,
+        WowInterpArg::Cubic => WowInterpolation::Cubic,
+    };
+    if let Some(v) = args.video_bpf_low {
+        request.decoder_params_override.insert("video_bpf_low".into(), v * 1.0e6);
+    }
+    if let Some(v) = args.video_bpf_high {
+        request.decoder_params_override.insert("video_bpf_high".into(), v * 1.0e6);
+    }
+    if let Some(v) = args.video_lpf {
+        request.decoder_params_override.insert("video_lpf_freq".into(), v * 1.0e6);
+    }
+    if args.video_lpf_order >= 1 {
+        request
+            .decoder_params_override
+            .insert("video_lpf_order".into(), args.video_lpf_order as f64);
+    }
+    if let Some(v) = args.audio_filterwidth {
+        request
+            .decoder_params_override
+            .insert("audio_filterwidth".into(), v * 1.0e6);
     }
 
-    ld_decode::set_worker_threads(args.threads);
+    ld_decode::set_worker_threads(threads);
     tracing::info!(
         "Worker threads: {} demod budget, {} tail pool (sinc gather / assembly)",
-        args.threads,
+        threads,
         ld_decode::tail_pool_threads()
     );
 
@@ -295,69 +886,75 @@ fn main() -> Result<()> {
     let mut reader = DecodeReader::new(input.source);
 
     let outfile = args.outfile.clone();
-    let luma: Box<dyn std::io::Write + Send> = if to_stdout {
-        Box::new(std::io::stdout())
-    } else {
-        Box::new(
-            File::create(format!("{outfile}.tbc"))
-                .with_context(|| format!("creating {outfile}.tbc"))?,
-        )
-    };
-    // Opened read+write: `File::create` alone is write-only on Windows, and
-    // the writer re-reads the fields array at close time to prepend the JSON
-    // header (os error 5 otherwise).
-    let json = if to_stdout {
+    let pre_efm = if to_stdout || args.no_efm {
         None
-    } else {
+    } else if args.pre_efm {
         Some(
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(format!("{outfile}.tbc.json"))
-                .with_context(|| format!("creating {outfile}.tbc.json"))?,
+            File::create(format!("{outfile}.prefm"))
+                .with_context(|| format!("creating {outfile}.prefm"))?,
         )
-    };
-    let audio = if args.disable_analog_audio || to_stdout {
-        None
     } else {
-        Some(
-            File::create(format!("{outfile}.pcm"))
-                .with_context(|| format!("creating {outfile}.pcm"))?,
-        )
-    };
-    let efm = if args.no_efm || to_stdout {
-        None
-    } else {
-        Some(
-            File::create(format!("{outfile}.efm"))
-                .with_context(|| format!("creating {outfile}.efm"))?,
-        )
-    };
-    let pre_efm = std::env::var_os("LD_DUMP_PREFM").map(|p| {
-        File::create(&p).unwrap_or_else(|e| panic!("creating prefm dump {}: {e}", p.to_string_lossy()))
-    });
-    // SQLite metadata sidecar, created fresh every run (like the reference,
-    // which unlinks any pre-existing `<out>.tbc.db`).
-    let db = if to_stdout {
-        None
-    } else {
-        Some(async_db::AsyncDbWriter::create(std::path::Path::new(
-            &format!("{outfile}.tbc.db"),
-        ))?)
+        std::env::var_os("LD_DUMP_PREFM").map(|p| {
+            File::create(&p)
+                .unwrap_or_else(|e| panic!("creating prefm dump {}: {e}", p.to_string_lossy()))
+        })
     };
     // The writer's per-field file writes run on a dedicated thread (FIFO, so
     // the byte stream is identical to the inline loop) and overlap the decode
     // serial tail instead of extending it.
-    let mut writer = async_writer::AsyncDecodeWriter::new(DecodeWriter::new(
-        luma,
-        audio,
-        efm,
-        pre_efm,
-        json,
-        db,
-    )?);
+    let mut writer = if output_cvbs {
+        let opts = ld_decode::CvbsOptions {
+            out_base: std::path::PathBuf::from(&outfile),
+            pal,
+            sample_encoding: request.cvbs_encoding,
+            has_nonstandard_values: pal,
+            black_level: cvbs_black_level,
+            write_audio: !args.disable_analog_audio && analog_audio_freq != 0.0,
+            write_efm: !args.no_efm,
+            legacy_origin: request.cvbs_legacy_origin,
+            system: if pal { "PAL" } else { "NTSC" },
+            version: ld_decode::REFERENCE_VERSION.to_string(),
+        };
+        async_writer::AsyncDecodeWriter::new(DecodeWriter::new_cvbs(
+            ld_decode::CvbsWriter::new(opts)?,
+            pre_efm,
+        )?)
+    } else {
+        let luma: Box<dyn std::io::Write + Send> = if to_stdout {
+            Box::new(std::io::stdout())
+        } else {
+            Box::new(
+                File::create(format!("{outfile}.tbc"))
+                    .with_context(|| format!("creating {outfile}.tbc"))?,
+            )
+        };
+        let audio = if args.disable_analog_audio || analog_audio_freq == 0.0 || to_stdout {
+            None
+        } else {
+            Some(
+                File::create(format!("{outfile}.pcm"))
+                    .with_context(|| format!("creating {outfile}.pcm"))?,
+            )
+        };
+        let efm = if args.no_efm || to_stdout {
+            None
+        } else {
+            Some(
+                File::create(format!("{outfile}.efm"))
+                    .with_context(|| format!("creating {outfile}.efm"))?,
+            )
+        };
+        // SQLite metadata sidecar, created fresh every run (like the reference,
+        // which unlinks any pre-existing `<out>.tbc.db`).
+        let db = if to_stdout {
+            None
+        } else {
+            Some(async_db::AsyncDbWriter::create(std::path::Path::new(
+                &format!("{outfile}.tbc.db"),
+            ))?)
+        };
+        async_writer::AsyncDecodeWriter::new(DecodeWriter::new(luma, audio, efm, pre_efm, db)?)
+    };
 
     let mut decoder = Decoder::new(Arc::clone(&spec), 0);
     if args.gpu && args.gpu_fast {
@@ -367,52 +964,63 @@ fn main() -> Result<()> {
         anyhow::bail!("--gpu-precision applies to --gpu-fast only (--gpu is always double)");
     }
     if args.gpu || args.gpu_fast {
+        let gpu_flag = if args.gpu { "--gpu" } else { "--gpu-fast" };
         let f64 = args.gpu_precision != Some(GpuPrecision::Single);
         match decoder.enable_gpu(args.gpu, f64) {
             Ok(what) => tracing::info!("GPU demodulator: {what}"),
-            Err(e) => anyhow::bail!("--gpu: {e}"),
+            Err(e) => anyhow::bail!("{gpu_flag}: {e}"),
         }
     }
     // Reference `main.py`: `ldd.blackIRE = 7.5` for NTSC unless `--NTSCJ`; the
     // decoder itself starts at 0, exactly like `LDdecode.__init__`.
     // PAL has no setup: black is blanking.
     decoder.set_black_ire(if args.ntscj || args.pal { 0.0 } else { 7.5 });
-    if args.disable_analog_audio {
-        decoder.set_analog_audio(0.0);
-    }
+    decoder.set_analog_audio(if args.disable_analog_audio {
+        0.0
+    } else {
+        analog_audio_freq
+    });
     decoder.set_digital_audio(!args.no_efm);
 
-    // Reference `main.py`: `roughseek(firstframe * 2)` always runs, and
-    // `seek()` scans from frame `args.start` when one was given, else from the
-    // target frame itself (on CAV a frame's code sits at field = 2 * frame, so
-    // that first guess is already the answer).
+    // Reference `main.py`: `roughseek(start_fileloc, False)` if given, else
+    // `roughseek(firstframe * 2)`.
+    if args.start_fileloc != -1.0 {
+        decoder.set_position_samples_f64(args.start_fileloc);
+    } else {
+        decoder.rough_seek_frames(args.start * 2.0);
+    }
+
     let mut start_base = 0u64;
-    if let Some(target) = args.seek {
-        let seek_start = if args.start > 0 { args.start as i64 } else { target };
-        decoder.rough_seek(seek_start * 2);
-        match run_seek(&mut reader, &spec, &mut decoder, target)? {
-            true => tracing::info!("Finished seek, starting decode at frame {}", target),
-            false => {
-                ld_decode::teeprintln!("ERROR: Seeking to frame {} failed (no readable frame code on the disc?)", target);
-                // The reference exits here before reading a field, so it never
-                // creates a `.tbc.json` and finishes its `.tbc.db` cleanly.
-                // Close the sidecars and drop the eagerly-created json (the
-                // same rule the zero-field decode follows).
-                if let Err(e) = writer.close(None) {
+    if args.seek != -1 {
+        let target = args.seek;
+        // Reference `ldd.seek(args.seek if firstframe == 0 else firstframe, args.seek)`:
+        // the scan starts at the target frame's code location, or at the
+        // fractional `--start` when one was given, over the roughseek above.
+        let seek_start = if args.start == 0.0 { target as f64 } else { args.start };
+        decoder.rough_seek_frames(seek_start * 2.0);
+        if !run_seek(&mut reader, &spec, &mut decoder, target)? {
+            ld_decode::teeprintln!("ERROR: Seeking failed");
+            // The reference exits here before reading a field. TBC output
+            // closes its `.tbc.db` cleanly; CVBS exits without a `.meta`
+            // (the reference never reaches CVBSWriter.close() there).
+            if !output_cvbs {
+                let capture_notes = decoder.cvbs_capture_notes();
+                if let Err(e) = writer.close(None, Vec::new(), capture_notes) {
                     tracing::warn!("closing the writer after a failed seek: {e:#}");
                 }
-                if !to_stdout {
-                    let _ = std::fs::remove_file(format!("{outfile}.tbc.json"));
-                }
-                std::process::exit(1);
             }
+            std::process::exit(1);
         }
         // The decoder now sits at the target field; put the reader just before
         // its read begin so `decode_all` builds the same window a `--start` run
         // would (and labels it with the matching absolute base).
         start_base = read_start_for(&spec, decoder.position());
         reader.seek_samples(start_base)?;
-    } else if args.start > 0 {
+    } else if args.start_fileloc != -1.0 {
+        start_base = read_start_for(&spec, decoder.position());
+        reader.seek_samples(start_base)?;
+        tracing::info!("read start at sample {start_base}");
+    } else if args.start > 0.0 {
         // Reference: `--start n` is a rough jump to frame n (`roughseek(n*2)`),
         // so position the reader just before the decoder's read begin (the
         // decoder skips straight to that field once decoding starts).
@@ -434,19 +1042,18 @@ fn main() -> Result<()> {
         }
     }
 
-    let max_frames = args.length;
+    let max_frames = Some(args.length);
     let seekable = reader.is_seekable();
-    let wrote_fields = decode_all(&mut reader, &mut writer, spec, decoder, max_frames, start_base, seekable)?;
-    if !to_stdout && !wrote_fields {
-        // Python 7.4.0 leaves no `.tbc.json` at all on a decode that handles
-        // no frames -- its JSONDumper never receives a snapshot and `_enqueue`
-        // drops the `None` -- while this writer creates the placeholder
-        // eagerly. Remove it: `decode_all` joined the writer thread, so the
-        // file handle is closed and the unlink is clean on Windows too.
-        if let Err(e) = std::fs::remove_file(format!("{outfile}.tbc.json")) {
-            tracing::warn!("removing zero-field .tbc.json: {e}");
-        }
-    }
+    let _wrote_fields = decode_all(
+        &mut reader,
+        &mut writer,
+        spec,
+        decoder,
+        max_frames,
+        start_base,
+        seekable,
+        args.ignoreleadout,
+    )?;
     Ok(())
 }
 
@@ -555,10 +1162,10 @@ fn setup_start(
     reader: &mut DecodeReader,
     spec: &DecoderSpec,
     decoder: &mut Decoder,
-    start_frame: u64,
+    start_frame: f64,
 ) -> Result<u64> {
     // Reference: `ldd.roughseek(firstframe * 2)` -> fdoffset = frame*2 fields.
-    decoder.rough_seek((start_frame as i64) * 2);
+    decoder.rough_seek_frames(start_frame * 2.0);
     let read_start = read_start_for(spec, decoder.position());
     reader.seek_samples(read_start)?;
     Ok(read_start)
@@ -572,6 +1179,7 @@ fn decode_all(
     max_frames: Option<u64>,
     initial_base: u64,
     seekable: bool,
+    ignore_leadout: bool,
 ) -> Result<bool> {
     // Overlap the blocking sample reads with the decode: wrap the reader in
     // the prefetch worker. All reads are served FIFO by one thread, so the
@@ -584,7 +1192,7 @@ fn decode_all(
 
     let chunk = spec.readlen() + 4 * spec.blocksize();
     let mut window: Vec<f32> = Vec::new();
-    let mut read_buffer = vec![0.0f32; chunk];
+    let _read_buffer = vec![0.0f32; chunk];
     let mut base: u64 = initial_base;
     let mut read_pos: u64 = initial_base;
     let mut final_chunk = false;
@@ -620,6 +1228,11 @@ fn decode_all(
     let mut skip: usize = 0;
     let t_start = std::time::Instant::now();
     loop {
+        // 8.0's main loop checks the frame limit before reading the next
+        // field (`while ... fields_written < req_frames * 2`).
+        if max_fields.is_some_and(|m| fields_written >= m) {
+            break;
+        }
         // Refill while the window is below the target so the read-ahead cannot
         // outrun the decoder's need by more than `max_keep` (previously the
         // head was drained past the decoder floor to bound the window, but
@@ -680,6 +1293,9 @@ fn decode_all(
             last_consumed = consumed;
             continue;
         }
+        // `speculation_log` rows logged while producing these fields (8.0
+        // inserts them through the output lane ahead of the field rows).
+        writer.write_speculation(decoder.take_speculation_rows())?;
         let metadata = decoder.metadata();
         let t_w0 = std::time::Instant::now();
         for field in &fields {
@@ -689,7 +1305,7 @@ fn decode_all(
             ld_decode::teeprintln!("WRITE fields={} us={}", fields.len(), t_w0.elapsed().as_micros());
         }
         fields_written += fields.len();
-        if decoder.lead_out() {
+        if !ignore_leadout && decoder.lead_out() {
             // Python's main.py stops right after the lead-out frame's second
             // field is written (`ldd.leadOut`), decoding nothing further.
             break;
@@ -707,12 +1323,13 @@ fn decode_all(
             // fields produced and the read position stops advancing).
             loop {
                 let (consumed, fields) = decoder.decode(&window[skip..], base, true)?;
+                writer.write_speculation(decoder.take_speculation_rows())?;
                 let metadata = decoder.metadata();
                 for field in &fields {
                     writer.write_writeable(field.clone(), metadata.as_ref())?;
                 }
                 fields_written += fields.len();
-                if decoder.lead_out() {
+                if !ignore_leadout && decoder.lead_out() {
                     break;
                 }
                 if max_fields.is_some_and(|m| fields_written >= m) {
@@ -749,14 +1366,16 @@ fn decode_all(
     }
 
     if fields_written != 0 {
-        tracing::info!("Completed: saving JSON and exiting.");
+        tracing::info!("Completed, exiting.");
     } else {
-        tracing::info!("Completed without handling any fields.");
+        tracing::info!("Completed without handling any frames.");
     }
 
     let metadata = decoder.metadata();
     let wrote_fields = metadata.is_some();
-    writer.close(metadata)?;
+    let capture_notes = decoder.cvbs_capture_notes();
+    let efm_tail = decoder.flush_efm();
+    writer.close(metadata, efm_tail, capture_notes)?;
     Ok(wrote_fields)
 }
 
@@ -769,7 +1388,7 @@ struct SeekHit {
     readloc: u64,
     /// Start field the scan really began at: the requested one, or 0 if a
     /// dead location made it fall back to the start of the file.
-    startfield: i64,
+    startfield: f64,
 }
 
 /// Sample position the reader must start at to feed a decoder sitting at
@@ -790,7 +1409,7 @@ fn seek_getframenr(
     reader: &mut DecodeReader,
     spec: &DecoderSpec,
     decoder: &mut Decoder,
-    startfield: i64,
+    startfield: f64,
 ) -> Result<Option<SeekHit>> {
     let mut startfield = startfield;
     let chunk = spec.readlen() + 4 * spec.blocksize();
@@ -803,7 +1422,7 @@ fn seek_getframenr(
     let mut window: Vec<f32> = Vec::new();
     let mut read_buffer = vec![0.0f32; chunk];
 
-    decoder.rough_seek(startfield);
+    decoder.rough_seek_frames(startfield);
     let mut base = read_start_for(spec, decoder.position());
     reader.seek_samples(base)?;
     let mut read_pos = base;
@@ -826,7 +1445,7 @@ fn seek_getframenr(
             let what = match &scanned {
                 ScannedField::NeedData(n) => format!("need={n}"),
                 ScannedField::Eof => "eof".to_string(),
-                ScannedField::Field { valid, readloc, frame_number } => format!(
+                ScannedField::Field { valid, readloc, frame_number, .. } => format!(
                     "valid={valid} readloc={readloc} fnr={frame_number:?}"
                 ),
             };
@@ -837,7 +1456,13 @@ fn seek_getframenr(
         }
 
         match scanned {
-            ScannedField::Field { frame_number: Some(frame), readloc, .. } => {
+            ScannedField::Field { frame_number: Some(frame), readloc, early_clv, .. } => {
+                if early_clv {
+                    tracing::error!("Cannot seek in early CLV disks w/o timecode");
+                    return Ok(None);
+                }
+                let rawloc = ((readloc as f64 / spec.bytes_per_field() as f64) / 2.0).floor() as i64;
+                tracing::info!("seeking: file loc {} frame # {}", rawloc, frame);
                 return Ok(Some(SeekHit { frame, readloc, startfield }));
             }
             ScannedField::Field { .. } => {
@@ -860,9 +1485,9 @@ fn seek_getframenr(
                     final_chunk = false;
                 } else if final_chunk {
                     // Nothing more to read: `decodefield` would return None.
-                    if startfield != 0 {
-                        startfield = 0;
-                        decoder.rough_seek(0);
+                    if startfield != 0.0 {
+                        startfield = 0.0;
+                        decoder.rough_seek_frames(0.0);
                         base = read_start_for(spec, 0);
                         reader.seek_samples(base)?;
                         window.clear();
@@ -877,11 +1502,11 @@ fn seek_getframenr(
                 }
             }
             ScannedField::Eof => {
-                if startfield != 0 {
+                if startfield != 0.0 {
                     // `seek_getframenr` retries a dead location at the start of
                     // the file once, continuing the same ten-field budget.
-                    startfield = 0;
-                    decoder.rough_seek(0);
+                    startfield = 0.0;
+                    decoder.rough_seek_frames(0.0);
                     base = read_start_for(spec, 0);
                     reader.seek_samples(base)?;
                     window.clear();
@@ -909,7 +1534,8 @@ fn run_seek(
     decoder: &mut Decoder,
     target: i64,
 ) -> Result<bool> {
-    let mut startfield = decoder.field_index();
+    tracing::info!("Beginning seek");
+    let mut startfield = decoder.field_index_f64();
 
     for _retry in 0..3 {
         let Some(hit) = seek_getframenr(reader, spec, decoder, startfield)? else {
@@ -923,15 +1549,16 @@ fn run_seek(
             // `roughseek(cur)`, i.e. the found field's own location, not the
             // decoder's position after it.
             let cur = (hit.readloc / spec.bytes_per_field() as u64) as i64;
-            decoder.rough_seek(cur);
+            tracing::info!("Finished seek");
             tracing::info!("Finished seeking, starting at frame {}", hit.frame);
+            decoder.rough_seek(cur);
             return Ok(true);
         }
 
         // Home in: two fields per frame. The reference advances from the start
         // field the scan was given (not the matched field): `curfield +=
         // ((target - fnr) * 2) - 1`.
-        startfield = (hit.startfield + (target - hit.frame) * 2 - 1).max(0);
+        startfield = (hit.startfield + ((target - hit.frame) * 2) as f64 - 1.0).max(0.0);
     }
 
     Ok(false)
@@ -958,5 +1585,15 @@ mod tests {
         assert_eq!(short.threads, 4);
         assert!(!short.ntscj);
         assert!(Args::try_parse_from(["ld-decode", "in.s16", "out", "-j", "4"]).is_err());
+    }
+
+    #[test]
+    fn tolerant_speculation_is_opt_in() {
+        let default_args = Args::parse_from(["ld-decode", "in.s16", "out"]);
+        assert!(!default_args.tolerant_speculation);
+        assert!(!DecodeRequest::default().tolerant_speculation);
+
+        let args = Args::parse_from(["ld-decode", "in.s16", "out", "--tolerant-speculation"]);
+        assert!(args.tolerant_speculation);
     }
 }

@@ -73,7 +73,6 @@ pub fn infer_format(path: &str) -> Result<SampleFormat> {
 /// Container rate assumed for a FLAC capture whose STREAMINFO cannot be read.
 /// ld-decode and the DdD tools write the capture with `-ar 40k`: the declared
 /// rate in kHz *is* the RF sample rate in MHz.
-const DEFAULT_FLAC_RATE_HZ: u32 = 40_000;
 
 /// An opened input: the sample stream plus the rate declared by the capture's
 /// own metadata, when it has any.
@@ -99,14 +98,14 @@ pub fn open_input(path: &str, format: SampleFormat) -> Result<Input> {
     } else {
         None
     };
-    let source = open_source(path, file, format, container_rate_hz.unwrap_or(DEFAULT_FLAC_RATE_HZ))?;
+    let source = open_source(path, file, format)?;
     Ok(Input { source, container_rate_hz })
 }
 
 /// Open a raw sample source (regular file). `path` is used by the FLAC/`.ldf`
 /// sources to reopen the file when seeking; `rate_hz` is the FLAC container
 /// rate (ffmpeg seeks by stream time).
-fn open_source(path: &str, file: File, format: SampleFormat, rate_hz: u32) -> Result<Box<dyn SampleSource>> {
+fn open_source(path: &str, file: File, format: SampleFormat) -> Result<Box<dyn SampleSource>> {
     Ok(match format {
         SampleFormat::S16Le => Box::new(RawSource::new(file, 2, widen_s16)),
         SampleFormat::U16Le => Box::new(RawSource::new(file, 2, widen_u16)),
@@ -115,8 +114,8 @@ fn open_source(path: &str, file: File, format: SampleFormat, rate_hz: u32) -> Re
         SampleFormat::F32Le => Box::new(RawSource::new(file, 4, widen_f32)),
         SampleFormat::Lds => Box::new(PackedSource::new(file, 4, 5, unpack_lds)),
         SampleFormat::R30 => Box::new(PackedSource::new(file, 3, 4, unpack_r30)),
-        SampleFormat::Ldf => open_ldf(path, file, rate_hz)?,
-        SampleFormat::Flac => open_raw_flac(path, file, 0, rate_hz)?,
+        SampleFormat::Ldf => open_ldf(path, file)?,
+        SampleFormat::Flac => open_raw_flac(path, file, 0)?,
     })
 }
 
@@ -155,7 +154,7 @@ fn open_stdin(format: SampleFormat) -> Result<Input> {
             let n = read_fully(&mut std::io::stdin().lock(), &mut head)?;
             head.truncate(n);
             let rate = flac_sample_rate(&head);
-            let source = FfmpegSource::spawn_stdin(head, rate.unwrap_or(DEFAULT_FLAC_RATE_HZ))
+            let source = FfmpegSource::spawn_stdin(head)
                 .context("reading FLAC/.ldf from stdin needs ffmpeg on PATH")?;
             Ok(Input { source: Box::new(source), container_rate_hz: rate })
         }
@@ -413,7 +412,7 @@ fn unrecognised(path: &str, head: &[u8], size: u64) -> String {
 /// and ~2.7x claxon's throughput on the GGV1069 capture -- claxon alone cannot
 /// keep up with the demod pool and starves it); claxon stays the fallback for
 /// `LD_NO_FFMPEG` and for shifted streams ffmpeg cannot probe.
-fn open_ldf(path: &str, mut file: File, rate_hz: u32) -> Result<Box<dyn SampleSource>> {
+fn open_ldf(path: &str, mut file: File) -> Result<Box<dyn SampleSource>> {
     let mut head = vec![0u8; PROBE_WINDOW];
     let n = read_fully(&mut file, &mut head)?;
     head.truncate(n);
@@ -430,7 +429,7 @@ fn open_ldf(path: &str, mut file: File, rate_hz: u32) -> Result<Box<dyn SampleSo
         .with_context(|| format!("seeking {path}"))?;
     match container {
         Container::Ogg if offset == 0 && std::env::var_os("LD_NO_FFMPEG").is_none() => {
-            if let Ok(src) = FfmpegSource::spawn(path, 0, rate_hz, FfmpegSeek::RestartDiscard) {
+            if let Ok(src) = FfmpegSource::spawn(path) {
                 return Ok(Box::new(src));
             }
             Ok(Box::new(LdfSource::open(path, file, offset)?))
@@ -439,17 +438,17 @@ fn open_ldf(path: &str, mut file: File, rate_hz: u32) -> Result<Box<dyn SampleSo
         // Bare FLAC follows the `.flac` route (ffmpeg first, claxon fallback),
         // but ffmpeg only probes the stream from offset 0 -- a shifted marker
         // goes straight to claxon positioned on it.
-        Container::Flac if offset == 0 => open_raw_flac(path, file, 0, rate_hz),
-        Container::Flac => Ok(Box::new(RawFlacSource::open(path, file, offset, rate_hz)?)),
+        Container::Flac if offset == 0 => open_raw_flac(path, file, 0),
+        Container::Flac => Ok(Box::new(RawFlacSource::open(path, file, offset)?)),
     }
 }
 
 /// Open a bare-FLAC capture: ffmpeg child first (C-speed decode, s16 semantics
 /// identical to the Python reference's PyAV resampler), claxon fallback at
 /// `offset` when ffmpeg is unavailable or cannot probe the stream.
-fn open_raw_flac(path: &str, mut file: File, offset: u64, rate_hz: u32) -> Result<Box<dyn SampleSource>> {
+fn open_raw_flac(path: &str, mut file: File, offset: u64) -> Result<Box<dyn SampleSource>> {
     if offset == 0 && std::env::var_os("LD_NO_FFMPEG").is_none() {
-        if let Ok(src) = FfmpegSource::spawn(path, 0, rate_hz, FfmpegSeek::PySeek) {
+        if let Ok(src) = FfmpegSource::spawn(path) {
             return Ok(Box::new(src));
         }
     }
@@ -457,7 +456,7 @@ fn open_raw_flac(path: &str, mut file: File, offset: u64, rate_hz: u32) -> Resul
         file.seek(SeekFrom::Start(offset))
             .with_context(|| format!("seeking {path}"))?;
     }
-    Ok(Box::new(RawFlacSource::open(path, file, offset, rate_hz)?))
+    Ok(Box::new(RawFlacSource::open(path, file, offset)?))
 }
 
 /// Streams input as raw `f32` samples and seeks by sample index.
@@ -826,15 +825,13 @@ struct RawFlacSource {
     /// Byte offset of the FLAC marker, from the container sniff (0 for ordinary
     /// `.flac` files; non-zero for a `.ldf` holding a shifted FLAC stream).
     offset: u64,
-    /// FLAC container rate in Hz (selects the Python-compat seek shim).
-    rate_hz: u32,
     flac: FlacReader<BufReader<File>>,
     block: Vec<i32>,
     block_pos: usize,
 }
 
 impl RawFlacSource {
-    fn open(path: &str, mut file: File, offset: u64, rate_hz: u32) -> Result<Self> {
+    fn open(path: &str, mut file: File, offset: u64) -> Result<Self> {
         if offset > 0 {
             file.seek(SeekFrom::Start(offset))
                 .with_context(|| format!("seeking {path}"))?;
@@ -843,7 +840,6 @@ impl RawFlacSource {
         Ok(Self {
             path: path.to_string(),
             offset,
-            rate_hz,
             flac,
             block: Vec::new(),
             block_pos: 0,
@@ -909,82 +905,36 @@ fn demote_child_priority(child: &std::process::Child) {
     }
 }
 
-/// How `FfmpegSource` repositions the child on `seek_samples`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FfmpegSeek {
-    /// Raw `.flac`: reproduce Python's LoadLDF seek artifact (the 1000x scale
-    /// error `flac_pyseek` models) with an ffmpeg output-time `-ss` seek.
-    PySeek,
-    /// Ogg `.ldf`: restart the child at sample 0 and discard the exact sample
-    /// count in-process — the same semantics claxon's `LdfSource` uses, which
-    /// the `.ldf` seek gates were verified with. ffmpeg's `-ss` is never used
-    /// here: it rounds to microseconds (0.04 samples at 40 kHz container rate)
-    /// and a one-sample slip would shift the whole stream.
-    RestartDiscard,
-}
-
 /// `.flac`/`.ldf` input decoded by an `ffmpeg` child process (C-speed FLAC
 /// decode, output as raw s16le mono on stdout — the same sample values the
 /// Python reference gets from its PyAV s16 resampler). Falls back to claxon
-/// (see `RawFlacSource`/`LdfSource`) if ffmpeg cannot be spawned.
+/// (see `RawFlacSource`/`LdfSource`) if ffmpeg cannot be spawned. Every seek
+/// restarts the child at sample 0 and discards the exact sample count in the
+/// reader: the 8.0 reference's LoadLDF delivers sample-exact positions for
+/// both Ogg and bare FLAC, and ffmpeg's `-ss` rounds to microseconds.
 struct FfmpegSource {
     path: String,
     child: std::process::Child,
     out: std::io::BufReader<std::process::ChildStdout>,
     out_bytes: Vec<u8>,
     out_pos: usize,
-    /// Samples to skip before serving the first sample (see `spawn`).
+    /// Samples to skip (stdin forward seeks only; file seeks restart).
     discard: u64,
-    /// FLAC container rate in Hz: ffmpeg seeks by stream time.
-    rate_hz: u32,
     /// Fed from stdin: forward-only, `seek_samples` can only skip ahead.
     from_stdin: bool,
     /// Absolute index of the next sample `read` returns (stdin seeks only).
     pos: u64,
-    /// Repositioning semantics for file-backed input.
-    seek: FfmpegSeek,
 }
 
 impl FfmpegSource {
-    /// Spawn `ffmpeg` decoding `path`, positioned at (or just before) sample
-    /// `from_sample`. The container rate is 40 kHz fiction = one RF sample per
-    /// stream unit (`rate_hz` per second); `-ss` seeks by stream time.
-    ///
-    /// `-ss` is placed AFTER `-i` (output seeking): on these raw FLAC files the
-    /// demuxer has no seek table, so input-side `-ss` guesses a byte offset from
-    /// average bitrate and lands hundreds of thousands of samples late. Output
-    /// seeking decodes from the start and discards to the exact stream time
-    /// (the same accurate semantics the Python reference gets from PyAV).
-    ///
-    /// ffmpeg's output `-ss` seek (decode from the start, discard to the
-    /// target time) is proven accurate only up to ~34.6B samples (the deepest
-    /// verified seek). Beyond that it silently outputs nothing: the discard is
-    /// bounded by the declared stream length, which these DdD files cap at
-    /// ~37.1B samples while the real frame data extends ~3x further. When the
-    /// target exceeds the proven range, spawn from the start (`-ss 0`) and
-    /// discard the exact sample count in the reader — same full-file decode
-    /// cost, guaranteed to deliver.
-    fn spawn(path: &str, from_sample: u64, rate_hz: u32, seek: FfmpegSeek) -> Result<Self> {
-        if std::env::var_os("LD_TRACE_SEEK").is_some() {
-            ld_decode::teeprintln!("FFMPEG SPAWN from_sample={from_sample}");
-        }
-        const MAX_SS_SAMPLE: u64 = 35_000_000_000;
-        let (seconds, discard) = match seek {
-            FfmpegSeek::RestartDiscard => (0.0, 0),
-            FfmpegSeek::PySeek if from_sample > MAX_SS_SAMPLE => (0.0, from_sample),
-            FfmpegSeek::PySeek => (from_sample as f64 / f64::from(rate_hz), 0),
-        };
-        if std::env::var_os("LD_TRACE_SEEK").is_some() {
-            ld_decode::teeprintln!("FFMPEG SPAWN -ss={seconds:.6}s discard={discard}");
-        }
+    /// Spawn `ffmpeg` decoding `path` from sample 0.
+    fn spawn(path: &str) -> Result<Self> {
         let mut cmd = std::process::Command::new("ffmpeg");
         cmd.arg("-nostdin")
             .arg("-v")
             .arg("error")
             .arg("-i")
             .arg(path)
-            .arg("-ss")
-            .arg(format!("{seconds:.6}"))
             .arg("-f")
             .arg("s16le")
             .arg("-ac")
@@ -1001,18 +951,16 @@ impl FfmpegSource {
             out: std::io::BufReader::with_capacity(1 << 20, stdout),
             out_bytes: Vec::new(),
             out_pos: 0,
-            discard,
-            rate_hz,
+            discard: 0,
             from_stdin: false,
             pos: 0,
-            seek,
         })
     }
 
     /// Spawn `ffmpeg` decoding a FLAC / Ogg-FLAC stream arriving on our stdin.
     /// `head` is what was already consumed to probe the container; a pump
     /// thread replays it, then forwards the rest of stdin.
-    fn spawn_stdin(head: Vec<u8>, rate_hz: u32) -> Result<Self> {
+    fn spawn_stdin(head: Vec<u8>) -> Result<Self> {
         if std::env::var_os("LD_NO_FFMPEG").is_some() {
             bail!("LD_NO_FFMPEG is set");
         }
@@ -1048,11 +996,8 @@ impl FfmpegSource {
             out_bytes: Vec::new(),
             out_pos: 0,
             discard: 0,
-            rate_hz,
             from_stdin: true,
             pos: 0,
-            // Unused: stdin seeks take the forward-only branch.
-            seek: FfmpegSeek::RestartDiscard,
         })
     }
 
@@ -1125,29 +1070,20 @@ impl SampleSource for FfmpegSource {
             self.pos = sample;
             return Ok(());
         }
-        match self.seek {
-            FfmpegSeek::PySeek => {
-                let target = flac_pyseek(sample, self.rate_hz);
-                self.kill();
-                *self = Self::spawn(&self.path, target, self.rate_hz, FfmpegSeek::PySeek)?;
+        // Same strategy as `LdfSource::seek_samples`: restart from sample 0
+        // and discard the exact count (the reference's LoadLDF also decodes
+        // from the start for these seeks).
+        self.kill();
+        *self = Self::spawn(&self.path)?;
+        let mut scratch = vec![0f32; 65536];
+        let mut remaining = sample;
+        while remaining > 0 {
+            let want = remaining.min(scratch.len() as u64) as usize;
+            let n = self.read(&mut scratch[..want])?;
+            if n == 0 {
+                break;
             }
-            FfmpegSeek::RestartDiscard => {
-                // Same strategy as `LdfSource::seek_samples`: restart from
-                // sample 0 and discard the exact count (the reference's ldf
-                // reader decodes from the start for these seeks too).
-                self.kill();
-                *self = Self::spawn(&self.path, 0, self.rate_hz, FfmpegSeek::RestartDiscard)?;
-                let mut scratch = vec![0f32; 65536];
-                let mut remaining = sample;
-                while remaining > 0 {
-                    let want = remaining.min(scratch.len() as u64) as usize;
-                    let n = self.read(&mut scratch[..want])?;
-                    if n == 0 {
-                        break;
-                    }
-                    remaining -= n as u64;
-                }
-            }
+            remaining -= n as u64;
         }
         Ok(())
     }
@@ -1183,7 +1119,6 @@ impl SampleSource for RawFlacSource {
         if std::env::var_os("LD_TRACE_SEEK").is_some() {
             ld_decode::teeprintln!("FLAC SEEK to {sample}");
         }
-        let sample = flac_pyseek(sample, self.rate_hz);
         let mut file = File::open(&self.path)
             .with_context(|| format!("reopening {} for seek", self.path))?;
         if self.offset > 0 {
@@ -1206,40 +1141,6 @@ impl SampleSource for RawFlacSource {
         }
         Ok(())
     }
-}
-
-/// Python-compat shim for the LoadLDF `.flac` seek artifact (see
-/// NOTES-flac-stock-mismatch.md). The reference decoder seeks via
-/// PyAV `container.seek((sample / 1000 - sample_rate) us)` (microseconds!),
-/// which for these DdD captures (40k container-rate fiction over 1:1 RF
-/// samples) lands ~1.29 s in -- at the FLAC frame containing that time,
-/// i.e. a frame with pts L = 4096 * floor((sample/1000 - 40000) / 102400)
-/// samples (4096-sample FLAC frames, 0.04 container samples per us). The
-/// reader then computes base = pts * 1000 (a 1000x scale error) and discards
-/// `sample - base` samples, so the delivered stream starts at
-/// `sample - 999 * L` instead of `sample`. Decoding the same bytes with the
-/// same decode pipeline is bit-exact, so reproducing this delivery offset is
-/// what makes rust's .flac output md5-identical to the python reference's.
-///
-/// The constants above (40000, 102400) are those of a 40 kHz container label.
-/// At any other rate nothing is known about what the reference delivers, so the
-/// seek is honest and sample-exact rather than a guess at its artifact.
-///
-/// `LD_NO_FLAC_PYSEEK=1` restores honest sample-exact seeking;
-/// `LD_FLAC_SHIFT=n` overrides the computed shift for A/B tests.
-fn flac_pyseek(sample: u64, rate_hz: u32) -> u64 {
-    if rate_hz != DEFAULT_FLAC_RATE_HZ || std::env::var_os("LD_NO_FLAC_PYSEEK").is_some() {
-        return sample;
-    }
-    if let Ok(s) = std::env::var("LD_FLAC_SHIFT") {
-        if let Ok(sh) = s.parse::<u64>() {
-            return sample.saturating_sub(sh);
-        }
-    }
-    let x = (sample / 1000).saturating_sub(40_000); // seek offset in us
-    let l = (x / 102_400) * 4096; // pts of the FLAC frame the seek lands on
-    let shift = 999 * l;
-    sample.saturating_sub(shift)
 }
 
 impl SampleSource for LdfSource {

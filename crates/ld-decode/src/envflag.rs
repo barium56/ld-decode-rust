@@ -6,6 +6,7 @@
 //! site owns a `CachedFlag` instead: one relaxed atomic load after the first
 //! probe. The value is read once per process, which is what the debug
 //! switches want anyway (`LD_DUMP_*` destinations are not re-read mid-run).
+#![allow(dead_code)]
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
@@ -138,30 +139,27 @@ mod tests {
             "decode/field.rs",
             &[
                 // Whole-field or whole-run probes only.
-                ("compute_burst_offsets", 4),
                 ("compute_linelocs", 2),
                 ("computewow_scaled", 1),
-                ("downscale", 17),
+                ("downscale", 15),
                 ("getpulses", 3),
                 ("gl0_trace", 1),
                 ("llstages_ok", 1),
                 ("process", 4),
-                ("refine_linelocs_burst", 1),
                 ("refine_linelocs_hsync", 9),
             ],
         ),
         (
             "decode/demodblock.rs",
-            // The block kernel is split into `demod_head` + `late_group_cpu` so
-            // `--gpu` can run the tail for a whole field's blocks at once; every
-            // one of these sits behind a cached `LD_DUMP_PIPE`/once-flag gate.
-            &[("demod_head", 3), ("late_group_cpu", 1)],
+            // 8.0 moved the block kernel to its own path; no direct env reads
+            // remain in the hot functions (debug hooks are gone or cached).
+            &[],
         ),
         (
             "optimized/scale_field.rs",
             &[("scale_field_sinc", 1), ("sinc_lut", 1)],
         ),
-        ("decode/vits.rs", &[("compute_vits_metrics", 1)]),
+        ("decode/vits.rs", &[]),
         (
             "decode/dropouts.rs",
             &[("detect_dropouts", 1), ("dropout_detect_demod", 1)],

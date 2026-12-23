@@ -8,7 +8,7 @@
 
 use crate::db::DbWriter;
 use anyhow::{Context, Result};
-use ld_decode::{DecoderMetadata, FieldInfoEntry};
+use ld_decode::{DecoderMetadata, FieldInfoEntry, SpeculationRow};
 use std::sync::mpsc::{channel, Sender};
 
 enum DbMsg {
@@ -17,6 +17,10 @@ enum DbMsg {
         metadata: DecoderMetadata,
         field_id: usize,
     },
+    /// One `speculation_log` row, queued in log order relative to the fields.
+    Speculation(SpeculationRow),
+    /// Final capture-row refresh at close.
+    Finalize(DecoderMetadata),
     /// Flush point: caller blocks on the paired receiver until the worker has
     /// committed everything queued before this message.
     Sync(std::sync::mpsc::Sender<()>),
@@ -44,6 +48,12 @@ impl AsyncDbWriter {
                             // A failed field insert must not kill the decode;
                             // surface it at finish() time instead.
                             let _ = db.write_field(&info, &metadata, field_id);
+                        }
+                        DbMsg::Speculation(row) => {
+                            let _ = db.write_speculation(&row);
+                        }
+                        DbMsg::Finalize(metadata) => {
+                            let _ = db.finalize_capture(&metadata);
                         }
                         DbMsg::Sync(ack) => {
                             let _ = ack.send(());
@@ -74,6 +84,20 @@ impl AsyncDbWriter {
                 metadata: metadata.clone(),
                 field_id,
             });
+        }
+    }
+
+    /// Queue one `speculation_log` row.
+    pub fn write_speculation(&self, row: &SpeculationRow) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(DbMsg::Speculation(row.clone()));
+        }
+    }
+
+    /// Queue the final capture-row refresh (runs before finish's sync).
+    pub fn finalize_capture(&self, metadata: &DecoderMetadata) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(DbMsg::Finalize(metadata.clone()));
         }
     }
 
