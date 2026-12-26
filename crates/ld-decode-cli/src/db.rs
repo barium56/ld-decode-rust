@@ -335,6 +335,9 @@ impl DbWriter {
     /// values reflect the whole decode.
     pub fn finalize_capture(&mut self, metadata: &DecoderMetadata) -> Result<()> {
         if let Some(id) = self.capture_id {
+            // Reference `close()`: raise durability to FULL before the final
+            // capture-row commit so the completed database is fsynced.
+            self.conn.pragma_update(None, "synchronous", "FULL")?;
             let tx = self.conn.transaction()?;
             update_capture(&tx, id, metadata)?;
             tx.commit()?;

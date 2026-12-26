@@ -5,6 +5,7 @@
 mod async_db;
 mod async_writer;
 mod db;
+mod interrupt;
 mod ldf_out;
 mod prefetch;
 mod reader;
@@ -1055,7 +1056,10 @@ fn main() -> Result<()> {
 
     let max_frames = Some(args.length);
     let seekable = reader.is_seekable();
-    let _wrote_fields = decode_all(
+    // Reference `main.py`: install the SIGINT handler after setup, around the
+    // field loop, so Ctrl-C is handled by the cleanup path (Gap 14).
+    interrupt::install();
+    let outcome = decode_all(
         &mut reader,
         &mut writer,
         spec,
@@ -1065,6 +1069,36 @@ fn main() -> Result<()> {
         seekable,
         args.ignoreleadout,
     )?;
+    if outcome.interrupted {
+        // Reference KeyboardInterrupt handler: print the message, call
+        // cleanup() (close outputs and finalize the capture row), report the
+        // flushed database for TBC output, then exit 1. No "Completed" line
+        // and no --write-test-ldf output.
+        eprintln!("\nTerminated, exiting");
+        let mut metadata = decoder.metadata();
+        // A field decoded just before the interrupt may be in `fieldinfo`
+        // without being written (we drop it with the loop); keep the capture
+        // row's count equal to the fields actually written, like the
+        // reference (which counts fields in writeout).
+        if let Some(m) = metadata.as_mut() {
+            m.number_of_sequential_fields = outcome.fields_written;
+        }
+        let capture_notes = decoder.cvbs_capture_notes();
+        let efm_tail = decoder.flush_efm();
+        if let Err(e) = writer.close(metadata, efm_tail, capture_notes) {
+            tracing::error!("closing outputs after interrupt: {e:#}");
+        }
+        if !output_cvbs && outcome.fields_written > 0 {
+            eprintln!(
+                "{outfile}.tbc.db written and flushed to disk ({} fields).",
+                outcome.fields_written
+            );
+        }
+        ld_decode::logging::file_flush();
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        std::process::exit(1);
+    }
     if let (Some(output_ldf), Some(start_sample)) =
         (args.write_test_ldf.as_deref(), write_test_start)
     {
@@ -1224,6 +1258,13 @@ fn setup_start(
     Ok(read_start)
 }
 
+/// Result of the field loop: whether Ctrl-C stopped it and how many fields
+/// were written (the reference `ldd.fields_written`).
+struct DecodeOutcome {
+    interrupted: bool,
+    fields_written: usize,
+}
+
 fn decode_all(
     reader: &mut DecodeReader,
     writer: &mut async_writer::AsyncDecodeWriter,
@@ -1233,7 +1274,7 @@ fn decode_all(
     initial_base: u64,
     seekable: bool,
     ignore_leadout: bool,
-) -> Result<bool> {
+) -> Result<DecodeOutcome> {
     // Overlap the blocking sample reads with the decode: wrap the reader in
     // the prefetch worker. All reads are served FIFO by one thread, so the
     // sample stream the decoder sees is identical to the synchronous path.
@@ -1281,6 +1322,12 @@ fn decode_all(
     let mut skip: usize = 0;
     let t_start = std::time::Instant::now();
     loop {
+        // Reference loops check for Ctrl-C between fields via
+        // KeyboardInterrupt; the flag is checked at every loop boundary so an
+        // interrupt leaves the outputs cleanly closed.
+        if interrupt::interrupted() {
+            break;
+        }
         // 8.0's main loop checks the frame limit before reading the next
         // field (`while ... fields_written < req_frames * 2`).
         if max_fields.is_some_and(|m| fields_written >= m) {
@@ -1299,7 +1346,10 @@ fn decode_all(
         // loop until the cap is reached or input ends).
         // Live window length (excluding the compacted-away prefix).
         let live_len = window.len() - skip;
-        while !final_chunk && (stalled || ((window.len() - skip) as u64) < (max_keep as u64)) {
+        while !final_chunk
+            && !interrupt::interrupted()
+            && (stalled || ((window.len() - skip) as u64) < (max_keep as u64))
+        {
             // Queue the read, then block on its data. The queue is two deep:
             // the reads issued here overlap with the decode+write below, so
             // the main thread's take() rarely waits on disk (the refills are
@@ -1314,8 +1364,16 @@ fn decode_all(
             // it kept this loop reading to the end of the input.
             stalled = false;
         }
+        if interrupt::interrupted() {
+            break;
+        }
         let t_d0 = std::time::Instant::now();
         let (consumed, fields) = decoder.decode(&window[skip..], base, final_chunk)?;
+        // Interrupt during decode: drop these fields and leave the loop
+        // without writing them, like readfield() raising KeyboardInterrupt.
+        if interrupt::interrupted() {
+            break;
+        }
         if std::env::var_os("LD_TIMING").is_some() {
             ld_decode::teeprintln!("DEC us={} fields={} consumed={} wlen={}", t_d0.elapsed().as_micros(), fields.len(), consumed, live_len);
         }
@@ -1379,7 +1437,13 @@ fn decode_all(
             // most one field, so keep calling it until it reports EOF (no
             // fields produced and the read position stops advancing).
             loop {
+                if interrupt::interrupted() {
+                    break;
+                }
                 let (consumed, fields) = decoder.decode(&window[skip..], base, true)?;
+                if interrupt::interrupted() {
+                    break;
+                }
                 writer.write_speculation(decoder.take_speculation_rows())?;
                 let metadata = decoder.metadata_for_step(fields_written == 0);
                 let nfields = fields.len();
@@ -1424,6 +1488,15 @@ fn decode_all(
         last_consumed = consumed;
     }
 
+    if interrupt::interrupted() {
+        // The caller prints the termination message and closes the outputs
+        // (reference prints before cleanup() and exits 1 without "Completed").
+        return Ok(DecodeOutcome {
+            interrupted: true,
+            fields_written,
+        });
+    }
+
     if fields_written != 0 {
         tracing::info!("Completed, exiting.");
     } else {
@@ -1431,11 +1504,13 @@ fn decode_all(
     }
 
     let metadata = decoder.metadata();
-    let wrote_fields = metadata.is_some();
     let capture_notes = decoder.cvbs_capture_notes();
     let efm_tail = decoder.flush_efm();
     writer.close(metadata, efm_tail, capture_notes)?;
-    Ok(wrote_fields)
+    Ok(DecodeOutcome {
+        interrupted: false,
+        fields_written,
+    })
 }
 
 /// One `seek_getframenr` scan result.

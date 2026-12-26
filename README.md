@@ -51,6 +51,9 @@ bug.
   verbose VITS metrics (`--verboseVITS`), and `--mtf_servo_reference
   staircase`. Each is verified byte-identical to the reference in TBC and CVBS
   modes.
+- **Ctrl-C cleanup**: a SIGINT / console Ctrl-C stops the decode between
+  fields, closes all outputs, finalizes the `.tbc.db` capture row and exits
+  with status 1, like the reference `KeyboardInterrupt` path.
 
 ## Quick start
 
@@ -292,6 +295,7 @@ crates/ld-decode-cli/   the `ld-decode` binary
   main.rs               argument parsing and window/refill loop
   reader.rs             input formats and seek behavior
   ldf_out.rs            `--RF_TBC` (`.tbc.ldf`) and `--write-test-ldf` writers
+  interrupt.rs          SIGINT / console Ctrl-C flag for clean shutdown
   writer.rs, db.rs      `.tbc`/`.pcm`/`.efm`/`.prefm`, CVBS sidecars and `.tbc.db` writers
   async_writer.rs       background writer thread
   async_db.rs           background `.tbc.db` thread
