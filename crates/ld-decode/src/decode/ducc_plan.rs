@@ -81,6 +81,7 @@ fn conj(a: C) -> C {
 /// `calc(j*(mask+1))`, and `operator[]` multiplies the pair. The twiddles are
 /// built with the UCRT `cos`/`sin` -- the same port the vendored header calls
 /// under `DUCC_UCRT_SHIM` -- so this reproduces ducc's table on both platforms.
+#[derive(Clone)]
 pub struct UnityRoots {
     n: usize,
     mask: usize,
@@ -779,6 +780,42 @@ impl C2cPlan {
         let roots = UnityRoots::new(n);
         let root = build_node(n, 1, 1, &roots);
         Self { n, root, roots }
+    }
+
+    /// ducc's `cfftp_vecpass<4, float>` decomposition for a length-`n`
+    /// complex transform: returns the radix-4 stride pass (`spass`, one
+    /// `cfftp4` with `l1=1`, `ido=n/4` over the whole length) and the
+    /// `n/4`-point complex sub-transform (`vpass`) that runs on each of the
+    /// four SIMD lanes, both using the `n`-point roots table. The 8.0
+    /// `rfft_f32` calls `r2c` with a 1-D input, so ducc sets `vectorize=true`
+    /// and its 16384-point `rfftp_complexify` inner c2c(8192) takes this
+    /// route; the batched `c2r_f32` uses a 2-D shape (`vectorize=false`) and
+    /// keeps the scalar chain. Callers run the four lanes as four contiguous
+    /// rows of `n/4` complex values.
+    pub fn vecpass4(n: usize) -> (Self, Self) {
+        let roots = UnityRoots::new(n);
+        let lanes = 4usize;
+        let ido = n / lanes;
+        let spass_root = Node {
+            ip: n,
+            l1: 1,
+            ido: 1,
+            rfct: 1,
+            body: Body::Chain(vec![Pass::new(lanes, 1, ido, &roots, 1)]),
+        };
+        let spass = Self {
+            n,
+            root: spass_root,
+            roots: roots.clone(),
+        };
+        let vn = n / lanes;
+        let vroot = build_node(vn, 1, 1, &roots);
+        let vpass = Self {
+            n: vn,
+            root: vroot,
+            roots,
+        };
+        (spass, vpass)
     }
 
     pub fn roots(&self) -> &UnityRoots {

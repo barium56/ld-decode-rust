@@ -5,7 +5,7 @@
 //! field's stage-1 audio with an overlap-save scheme, then `downscale_audio`
 //! resamples it to 44.1 kHz interleaved int16 stereo for the `.pcm` output.
 
-use crate::spec::DecoderSpec;
+use crate::spec::{np_cmul_assign, DecoderSpec};
 use rayon::prelude::*;
 use rustfft::num_complex::Complex64;
 
@@ -118,9 +118,12 @@ fn runfilter_audio_phase2(
             }
             full
         };
-        for (v, &f) in a2_fft.iter_mut().zip(&spec.filters.audio[ch].audio2_filter) {
-            *v *= f;
-        }
+        // Python's `a2_fft * audio2_filter` is a numpy complex128 array
+        // multiply, whose SIMD kernel rounds with FMA (`np_cmul`), not the
+        // plain 4-product complex multiply.  The difference is sub-LSB at
+        // 16-bit but can flip the last code of a 24-bit sample, so the
+        // audio path has to use numpy's arithmetic as well.
+        np_cmul_assign(&mut a2_fft, &spec.filters.audio[ch].audio2_filter);
             let out_full = crate::ffi_ducc::ifft(&a2_fft);
             let mut output = Vec::with_capacity(raw.len());
             for v in out_full.iter().take(raw.len()) {
@@ -360,4 +363,101 @@ pub(crate) fn downscale_audio(
 
     let next = *arange.last().unwrap_or(&0.0) - frametime;
     (output16, next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::DecodeRequest;
+    use crate::spec::np_cmul;
+
+    /// Reference for `runfilter_audio_phase2` with the stage-2 product
+    /// selectable: numpy's FMA complex multiply (`np_cmul`) or the plain
+    /// 4-product formula.  The synthetic input stays below the clip threshold,
+    /// so the clip mask is inactive in both.
+    fn stage2_reference(spec: &DecoderSpec, field: &[Vec<f32>; 2], use_fma: bool) -> [Vec<f64>; 2] {
+        let blocklen = spec.blocklen;
+        let centers = [spec.audio_lfreq, spec.audio_rfreq];
+        let mut out: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        for ch in 0..2 {
+            let n = field[ch].len().min(blocklen);
+            let center = centers[ch];
+            let raw: Vec<f32> = field[ch][..n].iter().map(|&v| v - center as f32).collect();
+            let mut a2_fft: Vec<Complex64> = if n < blocklen {
+                let mut a2_in = vec![Complex64::new(0.0, 0.0); blocklen];
+                for (dst, &s) in a2_in[..n].iter_mut().zip(&raw) {
+                    *dst = Complex64::new(f64::from(s), 0.0);
+                }
+                crate::ffi_ducc::fft(&a2_in)
+            } else {
+                let half = crate::ffi_ducc::rfft_f32(&raw);
+                let mut full = vec![Complex64::new(0.0, 0.0); n];
+                for (dst, &h) in full.iter_mut().zip(&half) {
+                    *dst = Complex64::new(f64::from(h.re), f64::from(h.im));
+                }
+                for k in 1..half.len() - 1 {
+                    let h = half[k];
+                    full[n - k] = Complex64::new(f64::from(h.re), -f64::from(h.im));
+                }
+                full
+            };
+            for (v, &f) in a2_fft.iter_mut().zip(&spec.filters.audio[ch].audio2_filter) {
+                *v = if use_fma { np_cmul(*v, f) } else { *v * f };
+            }
+            let ifft = crate::ffi_ducc::ifft(&a2_fft);
+            out[ch] = ifft.iter().take(n).map(|v| v.re + center).collect();
+        }
+        out
+    }
+
+    fn check_stage2_product(spec: &DecoderSpec, n: usize) {
+        let centers = [spec.audio_lfreq, spec.audio_rfreq];
+        let mut field: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+        for ch in 0..2 {
+            field[ch] = (0..n)
+                .map(|i| {
+                    let t = i as f64;
+                    (centers[ch]
+                        + 90000.0 * ((t * 0.37).sin() + 0.5 * (t * 0.011).cos()))
+                        as f32
+                })
+                .collect();
+        }
+        let got = runfilter_audio_phase2(spec, &field, 0);
+        let fma = stage2_reference(spec, &field, true);
+        let plain = stage2_reference(spec, &field, false);
+        for ch in 0..2 {
+            assert_eq!(got[ch].len(), fma[ch].len());
+            for (i, (a, b)) in got[ch].iter().zip(&fma[ch]).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "channel {ch} sample {i}: stage-2 product is not numpy's FMA complex multiply"
+                );
+            }
+            assert!(
+                fma[ch]
+                    .iter()
+                    .zip(&plain[ch])
+                    .any(|(a, b)| a.to_bits() != b.to_bits()),
+                "channel {ch}: test input does not distinguish FMA from plain multiply"
+            );
+        }
+    }
+
+    /// The stage-2 product `a2_fft * audio2_filter` must use numpy's FMA
+    /// complex multiply.  The plain 4-product formula differs only in the
+    /// last bits, which 16-bit output hides -- but it flipped one 24-bit WAV
+    /// sample in the 84321-frame RF-Sample_CLV_NTSC_side2 decode.
+    #[test]
+    fn stage2_product_uses_numpy_fma_complex_multiply() {
+        // NTSC: zero-padded f64 c2c branch (len < blocklen).
+        let ntsc = DecoderSpec::new(&DecodeRequest::default()).unwrap();
+        check_stage2_product(&ntsc, ntsc.blocklen / 5);
+        // PAL: f32 rfft branch widened to f64 (len == blocklen).
+        let mut req = DecodeRequest::default();
+        req.system = crate::request::ColorSystem::Pal;
+        let pal = DecoderSpec::new(&req).unwrap();
+        check_stage2_product(&pal, pal.blocklen);
+    }
 }

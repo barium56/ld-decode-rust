@@ -105,15 +105,6 @@ pub struct DecodeRequest {
     pub mtf_level: f64,
     /// MTF compensation offset (--MTF_offset).
     pub mtf_offset: f64,
-    /// Opt in to tolerant speculative field handling (--tolerant-speculation).
-    /// Off by default: fields decode inline with current parameters, matching
-    /// the earlier default path. With -t > 1 and this flag, threaded decodes
-    /// tolerate dead-band tracking trims on in-flight fields, as ld-decode 8.0
-    /// does.
-    pub tolerant_speculation: bool,
-    /// Require exact speculative parameter matches (--exact-speculation).
-    /// Overrides --tolerant-speculation; exact is already the default here.
-    pub exact_speculation: bool,
     /// Keep block demodulation on threads only (--demod-threads-only):
     /// disables speculative field jobs even with -t > 1.
     pub demod_threads_only: bool,
@@ -131,6 +122,26 @@ pub struct DecodeRequest {
     pub calibration_frames: u64,
     /// Scale luminance so the VITS white bar reads 100 IRE.
     pub vits_white_level: bool,
+    /// Report the full set of VITS metrics in the TBC metadata.
+    pub verbose_vits: bool,
+
+    // 8.0 RF/audio feature flags.
+    /// Enable AC3 RF symbol demodulation (NTSC only).
+    pub ac3: bool,
+    /// Write the intermediate RF TBC data (`.tbc.ldf`).
+    pub write_rf_tbc: bool,
+    /// Automatic RF echo cancellation from the RF cepstrum.
+    pub rf_echo_cancel: bool,
+    /// Manual RF echo taps as (delay_samples, amplitude); overrides auto.
+    pub rf_echo_taps: Vec<(f64, f64)>,
+    /// Remove the PAL LD-V4300D 8.4672 MHz digital-audio clock spur.
+    pub v4300d_coherent_subtract: bool,
+    /// Legacy alias for `v4300d_coherent_subtract`.
+    pub v4300d_notch_filter: bool,
+    /// Subtract the analog audio carriers' intermodulation (NTSC only).
+    pub audio_carrier_cancel: bool,
+    /// Remove the PAL analog audio carriers' image beat (PAL only).
+    pub pal_audio_image_cancel: bool,
 
     /// Auto level control (AGC) on first fields (--noAGC disables).
     pub use_agc: bool,
@@ -178,8 +189,6 @@ impl Default for DecodeRequest {
             deemp_str: None,
             mtf_level: 1.0,
             mtf_offset: 0.0,
-            tolerant_speculation: false,
-            exact_speculation: false,
             demod_threads_only: false,
             mtf_servo: true,
             mtf_servo_reference: None,
@@ -188,6 +197,15 @@ impl Default for DecodeRequest {
             chroma_dg: true,
             calibration_frames: 0,
             vits_white_level: false,
+            verbose_vits: false,
+            ac3: false,
+            write_rf_tbc: false,
+            rf_echo_cancel: false,
+            rf_echo_taps: Vec::new(),
+            v4300d_coherent_subtract: false,
+            v4300d_notch_filter: false,
+            audio_carrier_cancel: false,
+            pal_audio_image_cancel: false,
             use_agc: true,
             do_dod: true,
             efm_demod: EfmDemodKind::Timing,

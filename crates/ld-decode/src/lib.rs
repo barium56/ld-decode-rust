@@ -11,9 +11,9 @@ mod spec;
 mod vec_utils;
 
 pub use decode::{
-    parse_build_version, CvbsField, CvbsOptions, CvbsSummary, CvbsWriter, Decoder, DecoderMetadata,
-    DropOuts, FieldInfoEntry, LumaOutput, ScannedField, SpeculationRow, VitsMetrics, WriteableField,
-    BLOCKSIZE,
+    parse_build_version, ChromaDgOutput, CvbsField, CvbsOptions, CvbsSummary, CvbsWriter, Decoder,
+    DecoderMetadata, DropOuts, EfmProcessor, FieldInfoEntry, LumaOutput, ScannedField, SpeculationRow,
+    VitsMetrics, WriteableField, BLOCKSIZE,
 };
 pub use request::{
     ColorSystem, CvbsEncoding, DecodeRequest, EfmConfMode, EfmDemodKind, MtfServoReference,
@@ -46,6 +46,15 @@ static DEMOD_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// causing SMT contention that inflates pffold). The split stays `n/4`.
 /// Call before the first decode.
 pub fn set_worker_threads(n: usize) {
+    set_worker_threads_mode(n, false)
+}
+
+/// Like [`set_worker_threads`], with the tail pool default chosen for GPU
+/// demodulation (`gpu = true`): the demod budget is no longer spent on CPU
+/// demodulation, so the serial tail gets a larger share of it (measured +5%
+/// at the 6-thread default with the offloaded demod). `LD_TAIL_THREADS`
+/// still overrides the default.
+pub fn set_worker_threads_mode(n: usize, gpu: bool) {
     let n = n.max(1);
     DEMOD_THREADS.store(n, std::sync::atomic::Ordering::Relaxed);
     // `LD_TAIL_THREADS` overrides the `n/4` split. Read once, before any decode
@@ -53,11 +62,21 @@ pub fn set_worker_threads(n: usize) {
     // whenever the balance of work changes -- which `--gpu` does, by taking the
     // demod late group off the pool -- instead of editing and rebuilding for
     // every point of the sweep.
+    // At the default budget (physical cores - 2) `n / 4` rounds to one tail
+    // worker; two keeps the serial tail's parallel sections fed while the
+    // demod prefetch runs (measured +2-3% at the 6-thread default).
+    let tail_default = if gpu {
+        (n * 2 / 3).max(2)
+    } else if n >= 6 {
+        (n / 4).max(2)
+    } else {
+        (n / 4).max(1)
+    };
     let tail = std::env::var("LD_TAIL_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|v| *v >= 1)
-        .unwrap_or_else(|| (n / 4).max(1));
+        .unwrap_or(tail_default);
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(tail)
         .build_global();

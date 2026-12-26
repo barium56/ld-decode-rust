@@ -23,7 +23,7 @@
 use rustfft::num_complex::{Complex32, Complex64};
 
 use crate::ffi_ducc;
-use crate::spec::{np_cmul, np_cmul_extend, np_cpow, CalibLevels, Filters};
+use crate::spec::{np_cmul, np_cpow, CalibLevels, Filters};
 
 /// A borrow of everything a demodulation block needs from the spec, so the
 /// demod functions stay decoupled from the full `DecoderSpec`.
@@ -97,6 +97,29 @@ pub(crate) struct VideoChannels {
     pub audio: [Vec<f32>; 2],
     /// EFM equalised signal, clipped to i16.
     pub efm: Vec<i16>,
+    /// PAL audio image beat passed through the demod channel filter
+    /// (`demod_image`); empty when the image canceller is inactive.
+    pub demod_image: Vec<f32>,
+}
+
+/// Decoder-wide optional demodulation stages (RF echo, V4300D spur subtract,
+/// audio carrier canceller, PAL audio image canceller). Shared by all worker
+/// threads; the stateful stages are behind a mutex.
+#[derive(Default)]
+pub(crate) struct DemodExtras {
+    pub echo: Option<std::sync::Mutex<crate::decode::rf_echo::RfEcho>>,
+    pub v4300d: Option<crate::decode::spur_cancel::V4300d>,
+    pub audio_carrier_cancel: Option<crate::decode::spur_cancel::AudioCarrierCancel>,
+    pub image_cancel: Option<std::sync::Mutex<crate::decode::image_cancel::PalImageCancel>>,
+}
+
+impl DemodExtras {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.echo.is_none()
+            && self.v4300d.is_none()
+            && self.audio_carrier_cancel.is_none()
+            && self.image_cancel.is_none()
+    }
 }
 
 /// One demodulated block: the video channels plus the (always-cut) RF
@@ -582,35 +605,70 @@ impl Drop for DemodProf {
     }
 }
 
-/// PAL audio-carrier presence test (port of `pal_audio_carriers_present`).
-fn pal_audio_carriers_present(indata_fft: &[Complex64], spec: &DemodSpecRef) -> bool {
+/// Ranges `(lo, hi)` of the six PAL audio-carrier bands per carrier:
+/// carrier, lower flank, upper flank. `nfft` is the block spectrum length
+/// (`blocklen/2+1`). Exposed for the GPU path, which gathers these bands from
+/// the spectrum instead of reading it on the host.
+pub(crate) fn pal_band_ranges(spec: &DemodSpecRef, nfft: usize) -> Vec<(usize, usize)> {
     let fpb = spec.freq_hz / spec.blocklen as f64;
-    let bandpower = |f0: f64, width: f64| -> f64 {
+    let range = |f0: f64, width: f64| -> (usize, usize) {
         let lo = ((f0 - width) / fpb) as i64;
         let hi = ((f0 + width) / fpb) as i64 + 1;
-        let lo = lo.max(0) as usize;
-        let hi = (hi.max(0) as usize).min(indata_fft.len());
-        if lo >= hi {
-            return f64::NAN;
-        }
-        let vals: Vec<f64> = indata_fft[lo..hi]
-            .iter()
-            .map(|c| {
-                let mag = crate::spec::np_abs(*c);
-                mag * mag
-            })
-            .collect();
-        crate::decode::pairwise_sum_f64(&vals) / vals.len() as f64
+        let lo = lo.clamp(0, nfft as i64) as usize;
+        let hi = (hi.max(0) as usize).min(nfft).max(lo);
+        (lo, hi)
     };
-    let threshold = 5.0f64;
+    let mut out = Vec::with_capacity(6);
     for fcarrier in spec.filters.audio_carrier_freqs {
-        let carrier = bandpower(fcarrier, 40e3);
-        let flank = (bandpower(fcarrier - 175e3, 75e3) + bandpower(fcarrier + 175e3, 75e3)) / 2.0;
+        out.push(range(fcarrier, 40e3));
+        out.push(range(fcarrier - 175e3, 75e3));
+        out.push(range(fcarrier + 175e3, 75e3));
+    }
+    out
+}
+
+/// Mean bin power over a spectrum slice (NaN when empty).
+pub(crate) fn bandpower(x: &[Complex64]) -> f64 {
+    if x.is_empty() {
+        return f64::NAN;
+    }
+    let vals: Vec<f64> = x
+        .iter()
+        .map(|c| {
+            let mag = crate::spec::np_abs(*c);
+            mag * mag
+        })
+        .collect();
+    crate::decode::pairwise_sum_f64(&vals) / vals.len() as f64
+}
+
+/// Evaluate the PAL carrier threshold test from band powers in
+/// `pal_band_ranges` order.
+pub(crate) fn pal_bands_present(bandpowers: &[f64]) -> bool {
+    let threshold = 5.0f64;
+    for c in bandpowers.chunks_exact(3) {
+        let carrier = c[0];
+        let flank = (c[1] + c[2]) / 2.0;
         if carrier < threshold * flank {
             return false;
         }
     }
     true
+}
+
+/// PAL audio-carrier presence test (port of `pal_audio_carriers_present`).
+fn pal_audio_carriers_present(indata_fft: &[Complex64], spec: &DemodSpecRef) -> bool {
+    let powers: Vec<f64> = pal_band_ranges(spec, indata_fft.len())
+        .into_iter()
+        .map(|(lo, hi)| {
+            if lo >= hi {
+                f64::NAN
+            } else {
+                bandpower(&indata_fft[lo..hi])
+            }
+        })
+        .collect();
+    pal_bands_present(&powers)
 }
 
 fn cut_f32_slice(data: &[f32], spec: &DemodSpecRef, cut: bool) -> Vec<f32> {
@@ -635,6 +693,7 @@ pub(crate) fn demod_block_cpu(
     mtf_response: Option<&[Complex64]>,
     rotdelay: i64,
     block_no: u64,
+    extras: &DemodExtras,
 ) -> BlockDecode {
     let _prof = DemodProf::start();
     let _ = (mtf_level, block_no);
@@ -646,16 +705,25 @@ pub(crate) fn demod_block_cpu(
 
     // indata_fft = npfft.rfft(data[:blocklen]) -- f64 real transform.
     let samples: Vec<f64> = data[..blocklen].iter().map(|&v| f64::from(v)).collect();
-    let indata_fft = ffi_ducc::rfft(&samples);
+    let mut indata_fft = ffi_ducc::rfft(&samples);
     debug_assert_eq!(indata_fft.len(), nrf);
+    if let Some(echo) = &extras.echo {
+        if let Some(corrected) = echo.lock().unwrap().apply(&indata_fft) {
+            indata_fft = corrected;
+        }
+    }
 
     // rfhpf = irfft(indata_fft * Frfhpf_half, n=blocklen), cut with rotdelay.
-    let rfhpf_prod: Vec<Complex64> = indata_fft
-        .iter()
-        .zip(&filters.frfhpf_half)
-        .map(|(&a, &b)| np_cmul(a, b))
-        .collect();
-    let rfhpf_full = ffi_ducc::irfft(&rfhpf_prod, blocklen);
+    // The dropout highpass sees the echo-corrected input before the V4300D
+    // spur subtractor (8.0 computes it above `apply_v4300d`).
+    let rfhpf_full = ffi_ducc::irfft(
+        &indata_fft
+            .iter()
+            .zip(&filters.frfhpf_half)
+            .map(|(&a, &b)| np_cmul(a, b))
+            .collect::<Vec<_>>(),
+        blocklen,
+    );
     let rfhpf: Vec<f32> = {
         let len = rfhpf_full.len() as i64;
         let start_raw = spec.blockcut as i64 - rotdelay;
@@ -672,6 +740,25 @@ pub(crate) fn demod_block_cpu(
             rfhpf_full[start..stop].iter().map(|&v| v as f32).collect()
         }
     };
+
+    // V4300D spur removal (PAL only): EFM, video, audio and image cancel all
+    // see the corrected half spectrum from here on.
+    if let Some(v) = &extras.v4300d {
+        if let Some(corrected) = v.apply(&indata_fft) {
+            indata_fft = corrected;
+        }
+    }
+
+    // EFM inverse: one-sided half-spectrum filter product, clamped to i16
+    // below. Computed from the post-V4300D spectrum.
+    let efm_full = ffi_ducc::irfft(
+        &indata_fft
+            .iter()
+            .zip(&filters.fefm_half)
+            .map(|(&a, &b)| np_cmul(a, b))
+            .collect::<Vec<_>>(),
+        blocklen,
+    );
 
     // indata_fft_filt = indata_fft * RFVideo_half; PAL carriers notch; MTF.
     let mut indata_filt: Vec<Complex64> = indata_fft
@@ -696,6 +783,13 @@ pub(crate) fn demod_block_cpu(
     let hilbert = ffi_ducc::ifft(&indata_filt[..demod_len]);
     let mut demod = unwrap_hilbert(&hilbert, freq_hz_demod);
 
+    // PAL audio image beat: fitted per block from the unclipped demod, beside
+    // it (the servos and metrics keep reading the main demod).
+    let image: Option<Option<Vec<f32>>> = extras.image_cancel.as_ref().map(|m| {
+        let pic = m.lock().unwrap();
+        pic.compute(&indata_fft, &hilbert, &demod)
+    });
+
     // demod_raw: unfiltered demod written back over sample pairs.
     let mut raw_full = vec![0.0f32; blocklen];
     if demod_len > 0 {
@@ -714,16 +808,23 @@ pub(crate) fn demod_block_cpu(
     }
     let centre = filters.fvideo_rfft_centre;
     let centred: Vec<f32> = demod.iter().map(|&v| (v - centre) as f32).collect();
-    let spectrum = ffi_ducc::rfft_f32(&centred);
+    let mut spectrum = ffi_ducc::rfft_f32(&centred);
     let nh = blocklen / 4 + 1;
     debug_assert_eq!(spectrum.len(), nh);
+    if let Some(acc) = &extras.audio_carrier_cancel {
+        acc.apply(&indata_fft, &mut spectrum, centre);
+    }
 
     // Product of the single-precision spectrum with each stack row
     // (complex64 multiply with numpy's fmaf arithmetic), zero-padded to
     // blocklen/2+1 for the full-length inverse.
     let channels = filters.fvideo_rfft32.len();
+    // NTSC has 3 video rows, one short of ducc's 4-float batch lane group, so
+    // `f32_c2r_batch_rows` pads to 4 with a zero row (skipped via `channels`
+    // below) and the real rows take the vectorised path.
+    let batch_rows = ffi_ducc::f32_c2r_batch_rows(channels);
     let padded = blocklen / 2 + 1;
-    let mut prod: Vec<Complex32> = vec![Complex32::new(0.0, 0.0); channels * padded];
+    let mut prod: Vec<Complex32> = vec![Complex32::new(0.0, 0.0); batch_rows * padded];
     for (c, row) in filters.fvideo_rfft32.iter().enumerate() {
         let base = c * padded;
         for k in 0..nh {
@@ -734,8 +835,8 @@ pub(crate) fn demod_block_cpu(
             prod[base + k] = Complex32::new(re, im);
         }
     }
-    let mut video_results = vec![0.0f32; channels * blocklen];
-    ffi_ducc::irfft_f32_batch_rows_strided(channels, blocklen, &prod, padded, &mut video_results);
+    let mut video_results = vec![0.0f32; batch_rows * blocklen];
+    ffi_ducc::irfft_f32_batch_rows_strided(batch_rows, blocklen, &prod, padded, &mut video_results);
     for (c, &dc) in filters.fvideo_rfft_dc.iter().enumerate() {
         if dc != 0.0 {
             let base = c * blocklen;
@@ -754,13 +855,23 @@ pub(crate) fn demod_block_cpu(
     };
     let demod_raw = cut_f32_slice(&raw_full, spec, cut);
 
-    // EFM: one real inverse of the one-sided half-spectrum filter.
-    let efm_prod: Vec<Complex64> = indata_fft
-        .iter()
-        .zip(&filters.fefm_half)
-        .map(|(&a, &b)| np_cmul(a, b))
-        .collect();
-    let efm_full = ffi_ducc::irfft(&efm_prod, blocklen);
+    // PAL audio image channel: the beat as the demod channel's own filter
+    // passes it; a block with no carriers reads zero.
+    let demod_image_full: Vec<f32> = match (&extras.image_cancel, &image) {
+        (Some(m), Some(img)) => {
+            let pic = m.lock().unwrap();
+            match img.as_deref() {
+                Some(img) => {
+                    pic.filter_image_channel(img, &filters.fvideo_rfft32[0], blocklen)
+                }
+                None => vec![0.0f32; blocklen],
+            }
+        }
+        _ => Vec::new(),
+    };
+    let demod_image = cut_f32_slice(&demod_image_full, spec, cut);
+
+    // EFM: clamped to i16.
     let (es, ee) = kept_range(efm_full.len(), spec, cut);
     let efm: Vec<i16> = if es >= ee {
         Vec::new()
@@ -774,32 +885,11 @@ pub(crate) fn demod_block_cpu(
     // Analog audio stage 1: slice the rfft half via conjugate symmetry,
     // multiply by filt1, inverse c2c, unwrap, add low_freq, cast f32, cut/fdiv.
     let mut audio: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
-    let fdiv = filters.audio_fdiv.max(1);
     for (ch, out) in audio.iter_mut().enumerate() {
         let af = &filters.audio[ch];
-        let nbins_half = af.nbins / 2;
+        let half = af.nbins / 2;
         let lowbin = af.lowbin;
-        let highbin = lowbin + nbins_half;
-        let mut sliced: Vec<Complex64> = Vec::with_capacity(af.nbins);
-        sliced.extend_from_slice(&indata_fft[lowbin..highbin]);
-        for j in (lowbin + 1..highbin + 1).rev() {
-            let c = indata_fft[j];
-            sliced.push(Complex64::new(c.re, -c.im));
-        }
-        let mut a1_in = Vec::with_capacity(af.nbins);
-        for (&v, &f) in sliced.iter().zip(&af.filt1) {
-            a1_in.push(np_cmul(v, f));
-        }
-        let a1 = ffi_ducc::ifft(&a1_in);
-        let a1u = unwrap_hilbert(&a1, af.a1_freq);
-        let a1u_f32: Vec<f32> = a1u.iter().map(|&v| (v + af.low_freq) as f32).collect();
-        let cut_start = (spec.blockcut / fdiv).min(a1u_f32.len());
-        let cut_end = a1u_f32.len().saturating_sub(spec.blockcut_end / fdiv);
-        *out = if cut && cut_start < cut_end {
-            a1u_f32[cut_start..cut_end].to_vec()
-        } else {
-            a1u_f32
-        };
+        *out = audio_stage1_half(&indata_fft[lowbin..=lowbin + half], ch, spec, cut);
     }
 
     BlockDecode {
@@ -811,21 +901,29 @@ pub(crate) fn demod_block_cpu(
             demod_pilot,
             audio,
             efm,
+            demod_image,
         },
         rfhpf,
     }
 }
 
-/// Analog audio stage 1 of one channel from two runs of the full block
-/// spectrum (kept for the GPU modules; the CPU kernel slices the rfft half).
-pub(crate) fn audio_stage1(lo: &[Complex64], hi: &[Complex64], ch: usize, spec: &DemodSpecRef, cut: bool) -> Vec<f32> {
+/// Analog audio stage 1 from the half-spectrum run starting at `lowbin`:
+/// `x[j]` is bin `lowbin+j`, and at least `nbins/2+1` bins are required. Used
+/// by the CPU kernel and by the GPU path, which gathers this run on device.
+pub(crate) fn audio_stage1_half(x: &[Complex64], ch: usize, spec: &DemodSpecRef, cut: bool) -> Vec<f32> {
     let af = &spec.filters.audio[ch];
-    let fdiv = spec.filters.audio_fdiv;
-    let nbins_half = af.nbins / 2;
+    let fdiv = spec.filters.audio_fdiv.max(1);
+    let half = af.nbins / 2;
     let mut sliced: Vec<Complex64> = Vec::with_capacity(af.nbins);
-    np_cmul_extend(lo, &af.filt1[..nbins_half], &mut sliced);
-    np_cmul_extend(hi, &af.filt1[nbins_half..af.nbins], &mut sliced);
-    let a1 = ffi_ducc::ifft(&sliced);
+    sliced.extend_from_slice(&x[..half]);
+    for c in x[1..=half].iter().rev() {
+        sliced.push(Complex64::new(c.re, -c.im));
+    }
+    let mut a1_in = Vec::with_capacity(af.nbins);
+    for (&v, &f) in sliced.iter().zip(&af.filt1) {
+        a1_in.push(np_cmul(v, f));
+    }
+    let a1 = ffi_ducc::ifft(&a1_in);
     let a1u = unwrap_hilbert(&a1, af.a1_freq);
     let a1u_f32: Vec<f32> = a1u.iter().map(|&v| (v + af.low_freq) as f32).collect();
     let cut_start = (spec.blockcut / fdiv).min(a1u_f32.len());

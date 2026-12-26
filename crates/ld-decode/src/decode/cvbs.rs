@@ -10,9 +10,11 @@
 //! `<out>.efm`; the CLI writes the SQLite `.meta` / `.dropouts.meta` /
 //! `.efm.meta` sidecars from the summary `close` returns.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -103,24 +105,6 @@ impl CvbsField {
                 }
             });
         out
-    }
-
-    /// `Field.chroma_dg_cvbs_picture` for the NTSC path: the raw picture,
-    /// corrected on the decoder's output domain when a correction is held.
-    fn ntsc_picture(&self) -> Vec<u16> {
-        if !self.correction_active() {
-            return self.picture.as_ref().clone();
-        }
-        chroma_dg::apply_output_picture(
-            &self.picture,
-            self.out_scale,
-            self.levels.vsync_ire,
-            self.output_zero,
-            self.outfreq,
-            self.dg_slope,
-            self.dg_phase,
-            self.luma_gain,
-        )
     }
 
     /// `FieldPAL.downscale_cvbs`: resample this field onto its portion of the
@@ -357,47 +341,38 @@ fn encode_cvbs_frame(
     sample_encoding: CvbsEncoding,
     has_nonstandard_values: bool,
 ) -> (Vec<u8>, u64) {
-    let mut frame_10: Vec<f64> = frame.iter().map(|&v| v / 64.0).collect();
     let lo = CVBS_CLAMP_LO10;
     let hi = if sample_encoding == CvbsEncoding::U10 && has_nonstandard_values {
         CVBS_U10_CONTAINER_MAX
     } else {
         CVBS_CLAMP_HI10
     };
-    let mut n_clamped = frame_10.iter().filter(|&&v| v < lo || v > hi).count() as u64;
-    if n_clamped != 0 {
-        for v in frame_10.iter_mut() {
-            *v = v.clamp(lo, hi);
+    let reserved = hi > CVBS_CLAMP_HI10;
+    let mut n_clamped = 0u64;
+    let mut out = vec![0u8; frame.len() * 2];
+    let ptr = out.as_mut_ptr();
+    for (i, &raw) in frame.iter().enumerate() {
+        let mut v10 = raw / 64.0;
+        if v10 < lo || v10 > hi {
+            v10 = v10.clamp(lo, hi);
+            n_clamped += 1;
         }
-    }
-    let mut codes: Vec<f64> = frame_10.iter().map(|&v| v.round_ties_even()).collect();
-    if hi > CVBS_CLAMP_HI10 {
-        let mut n_reserved = 0u64;
-        for i in 0..codes.len() {
-            if codes[i] > CVBS_CLAMP_HI10 && codes[i] <= 1023.0 {
-                codes[i] = if frame_10[i] < 1021.5 {
-                    CVBS_CLAMP_HI10
-                } else {
-                    1024.0
-                };
-                n_reserved += 1;
-            }
+        let mut code = v10.round_ties_even();
+        if reserved && code > CVBS_CLAMP_HI10 && code <= 1023.0 {
+            code = if v10 < 1021.5 {
+                CVBS_CLAMP_HI10
+            } else {
+                1024.0
+            };
+            n_clamped += 1;
         }
-        n_clamped += n_reserved;
-    }
-    let mut out = Vec::with_capacity(codes.len() * 2);
-    match sample_encoding {
-        CvbsEncoding::U10 => {
-            for &c in &codes {
-                let v = c as i16;
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        CvbsEncoding::U16 => {
-            for &c in &codes {
-                let v = ((c as i32) << 6) as u16;
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+        let bits = match sample_encoding {
+            CvbsEncoding::U10 => (code as i16) as u16,
+            CvbsEncoding::U16 => ((code as i32) << 6) as u16,
+        };
+        let bytes = bits.to_le_bytes();
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(2 * i), 2);
         }
     }
     (out, n_clamped)
@@ -459,6 +434,112 @@ struct PendingField {
     audio: Vec<i32>,
 }
 
+/// The per-field side data that is only needed when the frame is committed.
+struct FrameSide {
+    dropouts: Vec<(i64, i64, i64)>,
+    efm: Vec<i8>,
+    audio: Vec<i32>,
+}
+
+/// One frame waiting for its two prepared fields (`to_spec_levels` output).
+struct PendingFrame {
+    a_rx: Receiver<Vec<f64>>,
+    b_rx: Receiver<Vec<f64>>,
+    a: Option<Vec<f64>>,
+    b: Option<Vec<f64>>,
+    first: FrameSide,
+    second: FrameSide,
+}
+
+struct CompletedFrame {
+    a: Vec<f64>,
+    b: Vec<f64>,
+    first: FrameSide,
+    second: FrameSide,
+}
+
+/// Maximum number of submitted frames that are not yet committed. Keeps
+/// memory bounded while letting the workers run ahead of the writer thread.
+const MAX_PENDING_FRAMES: usize = 2;
+
+/// `Field.chroma_dg_cvbs_picture` + `CVBSWriter._to_spec_levels` for the NTSC
+/// path. When no chroma correction is held the picture is read directly
+/// (the clone would only be copied into the levels anyway).
+fn ntsc_spec_levels(f: &CvbsField) -> Vec<f64> {
+    if !f.correction_active() {
+        return f.to_spec_levels(f.picture.as_slice());
+    }
+    let pic = chroma_dg::apply_output_picture(
+        &f.picture,
+        f.out_scale,
+        f.levels.vsync_ire,
+        f.output_zero,
+        f.outfreq,
+        f.dg_slope,
+        f.dg_phase,
+        f.luma_gain,
+    );
+    f.to_spec_levels(&pic)
+}
+
+struct PrepJob {
+    field: CvbsField,
+    reply: SyncSender<Vec<f64>>,
+}
+
+/// Small fixed pool for the heavy per-field NTSC frame preparation (chroma DG
+/// FFTs and spec-level remap). Pulling this off the writer thread lets frames
+/// be prepared while the writer thread keeps feeding EFM/audio/dropouts and
+/// writing the previous frames.
+struct NtscPrepPool {
+    tx: Option<std::sync::mpsc::Sender<PrepJob>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl NtscPrepPool {
+    fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<PrepJob>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let n = 2usize;
+        let mut handles = Vec::with_capacity(n);
+        for i in 0..n {
+            let rx = Arc::clone(&rx);
+            let h = std::thread::Builder::new()
+                .name(format!("cvbs-prep-{i}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = rx.lock().unwrap();
+                        guard.recv()
+                    };
+                    let Ok(job) = job else { break };
+                    let _ = job.reply.send(ntsc_spec_levels(&job.field));
+                })
+                .expect("spawning CVBS prep worker");
+            handles.push(h);
+        }
+        Self { tx: Some(tx), handles }
+    }
+
+    fn submit(&self, field: CvbsField) -> Receiver<Vec<f64>> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .as_ref()
+            .expect("CVBS prep pool closed")
+            .send(PrepJob { field, reply })
+            .expect("CVBS prep pool closed");
+        rx
+    }
+}
+
+impl Drop for NtscPrepPool {
+    fn drop(&mut self) {
+        self.tx.take();
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Port of `CVBSWriter`.
 pub struct CvbsWriter {
     fname_out: PathBuf,
@@ -490,6 +571,9 @@ pub struct CvbsWriter {
     seq_broken: bool,
     phase_seen: bool,
     last_phase: Option<i64>,
+
+    prep_pool: Option<NtscPrepPool>,
+    pending_frames: VecDeque<PendingFrame>,
 
     dropout_rows: Vec<(i64, i64, i64, i64)>,
     write_efm: bool,
@@ -547,6 +631,8 @@ impl CvbsWriter {
             seq_broken: false,
             phase_seen: false,
             last_phase: None,
+            prep_pool: None,
+            pending_frames: VecDeque::new(),
             dropout_rows: Vec::new(),
             write_efm: opts.write_efm,
             f_efm: None,
@@ -572,6 +658,9 @@ impl CvbsWriter {
         efm: &[i8],
         audio: &[i32],
     ) -> Result<()> {
+        // Write any completed pending frames first so frame bookkeeping below
+        // sees the same state as the synchronous path.
+        self.drain_pending(false)?;
         let is_first = fi.is_first_field;
         self.fields_seen += 1;
 
@@ -586,11 +675,13 @@ impl CvbsWriter {
 
         let phase = fi.field_phase_id;
         let cycle = if self.pal { 8 } else { 4 };
-        if self
+        let phase_bad = self
             .last_phase
-            .is_some_and(|last| phase != last % cycle + 1)
-            && (self.frames_written > 0 || self.pending_first.is_some())
-        {
+            .is_some_and(|last| phase != last % cycle + 1);
+        if phase_bad {
+            self.drain_pending(true)?;
+        }
+        if phase_bad && (self.frames_written > 0 || self.pending_first.is_some()) {
             self.seq_broken = true;
         }
         self.last_phase = Some(phase);
@@ -616,6 +707,7 @@ impl CvbsWriter {
 
         if is_first {
             if self.pending_first.is_some() {
+                self.drain_pending(true)?;
                 if self.frames_written > 0 {
                     self.seq_broken = true;
                 }
@@ -626,6 +718,7 @@ impl CvbsWriter {
         }
 
         if self.pending_first.is_none() {
+            self.drain_pending(true)?;
             if self.frames_written > 0 {
                 self.seq_broken = true;
             }
@@ -638,81 +731,135 @@ impl CvbsWriter {
     }
 
     fn emit_frame(&mut self, first: PendingField, second: PendingField) -> Result<()> {
-        let mut f_a = first.field;
-        let f_b = second.field;
+        let PendingField { field: mut f_a, dropouts: do_a, efm: efm_a, audio: audio_a } = first;
+        let PendingField { field: f_b, dropouts: do_b, efm: efm_b, audio: audio_b } = second;
         f_a.adopt_params(&f_b);
+        let side_a = FrameSide { dropouts: do_a, efm: efm_a, audio: audio_a };
+        let side_b = FrameSide { dropouts: do_b, efm: efm_b, audio: audio_b };
 
-        let frame: Vec<f64> = if !self.pal {
-            let pic_a = f_a.ntsc_picture();
-            let pic_b = f_b.ntsc_picture();
-            let a = f_a.to_spec_levels(&pic_a);
-            let b = f_b.to_spec_levels(&pic_b);
-            let spl = NTSC_SAMPLES_PER_LINE;
-            if self.ntsc_shift.is_none() {
-                self.ntsc_shift = Some(self.ntsc_origin_shift(&a));
-            }
-            let k = self.ntsc_shift.unwrap();
-            let mut frame = Vec::with_capacity(NTSC_FRAME_SAMPLES);
-            if k >= 0 {
-                let k = k as usize;
-                frame.extend_from_slice(&a[k.min(a.len())..(263 * spl).min(a.len())]);
-                let end = (262 * spl + k).min(b.len());
-                frame.extend_from_slice(&b[..end]);
-            } else {
-                let head_len = (-k) as usize;
-                match &self.ntsc_prev_tail {
-                    Some(tail) => frame.extend_from_slice(tail),
-                    None => frame.extend(std::iter::repeat(self.blank16).take(head_len)),
-                }
-                frame.extend_from_slice(&a[..(263 * spl).min(a.len())]);
-                let end = (262 * spl as i64 + k).clamp(0, b.len() as i64) as usize;
-                frame.extend_from_slice(&b[..end]);
-                self.ntsc_prev_tail = Some(b[end..(262 * spl).min(b.len())].to_vec());
-            }
-            self.measure_ntsc_lock(&frame);
-            frame
-        } else {
-            let mut a_raw;
-            let b_raw;
-            if !self.lock_initialised {
-                a_raw = f_a.downscale_cvbs(self.pal_shift);
-                if let Some(delta) = self.pal_phase_error(&a_raw) {
-                    self.pal_shift += delta / 90.0;
-                    a_raw = f_a.downscale_cvbs(self.pal_shift);
-                }
-                let origin = if self.legacy_origin {
-                    None
-                } else {
-                    self.origin_shift(&a_raw, PAL_FRAME_SAMPLES as f64 / PAL_FRAME_LINES)
-                };
-                if let Some(o) = origin {
-                    if o != 0 {
-                        self.pal_shift += o as f64;
-                        a_raw = f_a.downscale_cvbs(self.pal_shift);
+        if self.pal {
+            return self.emit_pal_frame(f_a, f_b, side_a, side_b);
+        }
+
+        if self.ntsc_shift.is_none() {
+            // The first frame measures the line origin: prepare it inline.
+            let (a, b) = std::thread::scope(|sc| {
+                let ha = sc.spawn(|| ntsc_spec_levels(&f_a));
+                let b = ntsc_spec_levels(&f_b);
+                (ha.join().expect("CVBS picture thread panicked"), b)
+            });
+            self.ntsc_shift = Some(self.ntsc_origin_shift(&a));
+            let done = CompletedFrame { a, b, first: side_a, second: side_b };
+            return self.commit_ntsc(done);
+        }
+
+        self.drain_pending(false)?;
+        if self.pending_frames.len() >= MAX_PENDING_FRAMES {
+            self.drain_pending(true)?;
+        }
+        let (a_rx, b_rx) = {
+            let pool = self.prep_pool.get_or_insert_with(NtscPrepPool::new);
+            (pool.submit(f_a), pool.submit(f_b))
+        };
+        self.pending_frames.push_back(PendingFrame {
+            a_rx,
+            b_rx,
+            a: None,
+            b: None,
+            first: side_a,
+            second: side_b,
+        });
+        Ok(())
+    }
+
+    /// Commit every ready pending frame in submission order. With `block`
+    /// set, wait for the front frame first if it is not ready yet.
+    fn drain_pending(&mut self, block: bool) -> Result<()> {
+        let mut allow_block = block;
+        loop {
+            let Some(front) = self.pending_frames.front_mut() else {
+                break;
+            };
+            if front.a.is_none() {
+                match front.a_rx.try_recv() {
+                    Ok(v) => front.a = Some(v),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        panic!("CVBS picture thread panicked")
                     }
                 }
-                self.lock_initialised = true;
-                b_raw = f_b.downscale_cvbs(self.pal_shift);
-            } else {
-                b_raw = f_b.downscale_cvbs(self.pal_shift);
-                a_raw = f_a.downscale_cvbs(self.pal_shift);
             }
-
-            if let Some(resid) = self.pal_phase_error(&a_raw) {
-                self.lock_residuals.push(resid);
-                self.pal_shift += (PAL_LOCK_GAIN * resid / 90.0).clamp(-0.05, 0.05);
+            if front.b.is_none() {
+                match front.b_rx.try_recv() {
+                    Ok(v) => front.b = Some(v),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        panic!("CVBS picture thread panicked")
+                    }
+                }
             }
+            let ready = front.a.is_some() && front.b.is_some();
+            if ready {
+                let pf = self.pending_frames.pop_front().unwrap();
+                let done = CompletedFrame {
+                    a: pf.a.unwrap(),
+                    b: pf.b.unwrap(),
+                    first: pf.first,
+                    second: pf.second,
+                };
+                self.commit_ntsc(done)?;
+                continue;
+            }
+            if !allow_block {
+                break;
+            }
+            allow_block = false;
+            let front = self.pending_frames.front_mut().unwrap();
+            if front.a.is_none() {
+                front.a = Some(front.a_rx.recv().expect("CVBS picture thread panicked"));
+            }
+            if front.b.is_none() {
+                front.b = Some(front.b_rx.recv().expect("CVBS picture thread panicked"));
+            }
+        }
+        Ok(())
+    }
 
-            let a = f_a.to_spec_levels(&a_raw);
-            let b = f_b.to_spec_levels(&b_raw);
-            let mut frame = Vec::with_capacity(PAL_FRAME_SAMPLES);
-            frame.extend_from_slice(&a);
-            frame.extend_from_slice(&b);
-            frame
-        };
+    /// NTSC frame lattice assembly (line origin shift applied to the two
+    /// prepared fields) and burst-lock measurement.
+    fn ntsc_assemble(&mut self, a: &[f64], b: &[f64]) -> Vec<f64> {
+        let spl = NTSC_SAMPLES_PER_LINE;
+        let k = self.ntsc_shift.unwrap();
+        let mut frame = Vec::with_capacity(NTSC_FRAME_SAMPLES);
+        if k >= 0 {
+            let k = k as usize;
+            frame.extend_from_slice(&a[k.min(a.len())..(263 * spl).min(a.len())]);
+            let end = (262 * spl + k).min(b.len());
+            frame.extend_from_slice(&b[..end]);
+        } else {
+            let head_len = (-k) as usize;
+            match &self.ntsc_prev_tail {
+                Some(tail) => frame.extend_from_slice(tail),
+                None => frame.extend(std::iter::repeat(self.blank16).take(head_len)),
+            }
+            frame.extend_from_slice(&a[..(263 * spl).min(a.len())]);
+            let end = (262 * spl as i64 + k).clamp(0, b.len() as i64) as usize;
+            frame.extend_from_slice(&b[..end]);
+            self.ntsc_prev_tail = Some(b[end..(262 * spl).min(b.len())].to_vec());
+        }
+        self.measure_ntsc_lock(&frame);
+        frame
+    }
 
+    fn commit_ntsc(&mut self, done: CompletedFrame) -> Result<()> {
+        let frame = self.ntsc_assemble(&done.a, &done.b);
+        self.commit_frame(&frame, &done.first, &done.second)
+    }
+
+    /// Write one frame and its side data (dropouts, EFM, WAV), in frame order.
+    fn commit_frame(&mut self, frame: &[f64], first: &FrameSide, second: &FrameSide) -> Result<()> {
         let frame_id = self.frames_written as i64;
-        if !self.write_frame(&frame)? {
+        if !self.write_frame(frame)? {
             return Ok(());
         }
         self.collect_dropouts(frame_id, &first.dropouts, &second.dropouts);
@@ -722,6 +869,53 @@ impl CvbsWriter {
             self.push_audio(&second.audio)?;
         }
         Ok(())
+    }
+
+    fn emit_pal_frame(
+        &mut self,
+        f_a: CvbsField,
+        f_b: CvbsField,
+        first: FrameSide,
+        second: FrameSide,
+    ) -> Result<()> {
+        let mut a_raw;
+        let b_raw;
+        if !self.lock_initialised {
+            a_raw = f_a.downscale_cvbs(self.pal_shift);
+            if let Some(delta) = self.pal_phase_error(&a_raw) {
+                self.pal_shift += delta / 90.0;
+                a_raw = f_a.downscale_cvbs(self.pal_shift);
+            }
+            let origin = if self.legacy_origin {
+                None
+            } else {
+                self.origin_shift(&a_raw, PAL_FRAME_SAMPLES as f64 / PAL_FRAME_LINES)
+            };
+            if let Some(o) = origin {
+                if o != 0 {
+                    self.pal_shift += o as f64;
+                    a_raw = f_a.downscale_cvbs(self.pal_shift);
+                }
+            }
+            self.lock_initialised = true;
+            b_raw = f_b.downscale_cvbs(self.pal_shift);
+        } else {
+            b_raw = f_b.downscale_cvbs(self.pal_shift);
+            a_raw = f_a.downscale_cvbs(self.pal_shift);
+        }
+
+        if let Some(resid) = self.pal_phase_error(&a_raw) {
+            self.lock_residuals.push(resid);
+            self.pal_shift += (PAL_LOCK_GAIN * resid / 90.0).clamp(-0.05, 0.05);
+        }
+
+        let a = f_a.to_spec_levels(&a_raw);
+        let b = f_b.to_spec_levels(&b_raw);
+        let mut frame = Vec::with_capacity(PAL_FRAME_SAMPLES);
+        frame.extend_from_slice(&a);
+        frame.extend_from_slice(&b);
+
+        self.commit_frame(&frame, &first, &second)
     }
 
     fn write_frame(&mut self, frame: &[f64]) -> Result<bool> {
@@ -1023,6 +1217,8 @@ impl CvbsWriter {
     }
 
     pub fn close(&mut self, capture_notes: Option<String>) -> Result<CvbsSummary> {
+        self.drain_pending(true)?;
+        self.prep_pool = None;
         if let Some(mut f) = self.f_video.take() {
             f.flush()?;
         }

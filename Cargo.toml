@@ -5,6 +5,14 @@ members = [
 ]
 resolver = "2"
 
+# The vendored libsqlite3-sys compiles the SQLite 3.49.1 amalgamation instead
+# of the 3.53.2 copy the crate ships. The Python 8.0 reference (bundled
+# CPython 3.12 / sqlite3.dll) writes 3.49.1's version number into the SQLite
+# file header; linking the same library version makes the database files
+# byte-identical.
+[patch.crates-io]
+libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
+
 [profile.release]
 opt-level = 3
 lto = "fat"

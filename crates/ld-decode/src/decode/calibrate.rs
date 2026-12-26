@@ -35,10 +35,22 @@ pub(crate) const DG_PHASE_MIN_SAMPLES: usize = 16;
 pub(crate) const WARMUP_DG_PHASE_FIELDS: usize = 50;
 pub(crate) const DG_SLOPE_DEADBAND: f64 = 0.0004;
 pub(crate) const DG_PHASE_DEADBAND: f64 = 0.005;
-/// Speculation tolerance multiplier: in-flight fields keep a correction whose
-/// slope/phase is within this many adoption dead-bands of the current one.
-pub(crate) const DG_SPECULATION_TOLERANCE: f64 = 2.0;
 const CHROMA_DG_ANCHOR_IRE: f64 = 50.0;
+// PAL staircase servo constants (8.0 decoder.py).
+pub(crate) const MTF_LINEARITY_SLOPE_PER_LEVEL: f64 = 1.5e-3;
+pub(crate) const MTF_LINEARITY_SCATTER: f64 = 0.8;
+pub(crate) const MTF_LINEARITY_MIN_SAMPLES: usize = 6;
+pub(crate) const MTF_2T_GAIN_PAL: f64 = 6.0;
+pub(crate) const MTF_2T_SCATTER_PAL: f64 = 0.35;
+pub(crate) const MTF_LINEARITY_HANDBACK: f64 = 0.5;
+// VITS white-level servo constants (8.0 checkLumaLevel).
+const ITS_WHITE_NOMINAL_IRE: f64 = 100.0;
+const LEVEL_KEEP: usize = 24;
+const LEVEL_MAX_AGE_FIELDS: f64 = 240.0;
+const LEVEL_MIN_SAMPLES: usize = 6;
+const LEVEL_DEADBAND: f64 = 0.002;
+const LEVEL_CLAMP: f64 = 0.05;
+const LEVEL_MIN_ADOPT_FIELDS: f64 = 100.0;
 
 #[derive(Clone)]
 pub(crate) struct VitsSample {
@@ -58,8 +70,19 @@ pub(crate) struct VeqSample {
 
 pub(crate) struct CalibState {
     pub servo_samples: Vec<VitsSample>,
+    /// 2T readings kept beside the staircase pool for handover.
+    pub servo_samples_2t: Vec<VitsSample>,
+    pub servo_handed_over: bool,
     pub servo_last_adopt: Option<f64>,
     pub servo_engaged: bool,
+    pub mtf_servo_staircase: bool,
+    pub mtf_servo_min_samples: usize,
+    /// VITS white-level servo state (--vits_white_level).
+    pub luma_level_servo: bool,
+    pub luma_level_gain: f64,
+    pub level_samples: Vec<(u64, f64)>,
+    pub level_last_adopt: Option<f64>,
+    pub level_calibrated: bool,
     pub deemp_burst_samples: Vec<f64>,
     pub deemp_burst_offset: Option<f64>,
     pub deemp_calibrated: bool,
@@ -106,8 +129,15 @@ pub(crate) struct CalibState {
     pub warmup_run: Option<WarmupRun>,
     /// Set when 8.0's `_flush_pipeline` hard-restarts the field engine: an
     /// AGC change or the first auto-deemp adoption discards in-flight jobs
-    /// instead of tolerating their stale parameter snapshots.
+    /// and resets the window predictor.
     pub last_spec_hard_reset: bool,
+    /// 8.0 `_agc_adjusted_last`: the last `calibrate` call adjusted the AGC
+    /// levels, so the redo path logs the worker restart (`_restart_workers`).
+    pub agc_adjusted_last: bool,
+    /// Cached `servo_target` keyed by (rounded imtf_strength bits, video_eq).
+    pub servo_target_cache: Option<(u64, Option<Vec<(f64, f64)>>, f64)>,
+    /// Cached per-field 2T peak gains keyed by (imtf_strength bits, video_eq).
+    pub two_t_gain_cache: Option<(u64, Option<Vec<(f64, f64)>>, f64, f64)>,
 }
 
 pub(crate) struct PendingEntry {
@@ -119,9 +149,6 @@ pub(crate) struct PendingEntry {
     pub redos: u32,
     pub force_redo: bool,
     pub independent: bool,
-    /// Chroma DG key the field job decoded with; None for inline, warm-up,
-    /// repaired, rejected, or re-done fields.
-    pub dispatched_dg: Option<crate::decode::ChromaDgKey>,
 }
 
 pub(crate) struct WarmupRun {
@@ -135,6 +162,13 @@ pub(crate) struct WarmupRun {
     pub mtf0: f64,
     pub strength0: f64,
     pub veq0: Option<Vec<(f64, f64)>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ServoRef {
+    Staircase,
+    Current,
+    TwoT,
 }
 
 impl CalibState {
@@ -152,13 +186,38 @@ impl CalibState {
             && spec.mtf_offset == 0.0
             && !spec.mtf_readout;
         let auto_deemp = spec.auto_deemp;
-        let gain = if pal { 6.0 } else { 20.0 };
+        let staircase = spec.mtf_servo_staircase;
+        let (gain, deadband, scatter, min_samples) = if staircase {
+            (
+                1.0 / MTF_LINEARITY_SLOPE_PER_LEVEL,
+                0.10,
+                MTF_LINEARITY_SCATTER,
+                MTF_LINEARITY_MIN_SAMPLES,
+            )
+        } else {
+            let g = if pal { 6.0 } else { 20.0 };
+            (
+                g,
+                0.10 * g / 6.0,
+                0.35 * g / 6.0,
+                MTF_SERVO_MIN_SAMPLES,
+            )
+        };
         let ff_db = if pal { MTF_DEEMP_FEEDFORWARD_DB_PAL } else { MTF_DEEMP_FEEDFORWARD_DB_NTSC };
         let ff = if spec.mtf_readout { 0.0 } else { ff_db / db_per_unit };
         Self {
             servo_samples: Vec::new(),
+            servo_samples_2t: Vec::new(),
+            servo_handed_over: false,
             servo_last_adopt: None,
             servo_engaged: false,
+            mtf_servo_staircase: staircase,
+            mtf_servo_min_samples: min_samples,
+            luma_level_servo: spec.vits_white_level,
+            luma_level_gain: 1.0,
+            level_samples: Vec::new(),
+            level_last_adopt: None,
+            level_calibrated: false,
             deemp_burst_samples: Vec::new(),
             deemp_burst_offset: None,
             deemp_calibrated: !auto_deemp,
@@ -192,14 +251,17 @@ impl CalibState {
             chroma_dg_phase: 0.0,
             mtf_2t_servo: mtf_2t,
             mtf_servo_gain: gain,
-            mtf_servo_deadband: 0.10 * gain / 6.0,
-            mtf_servo_scatter: 0.35 * gain / 6.0,
+            mtf_servo_deadband: deadband,
+            mtf_servo_scatter: scatter,
             mtf_servo_clip: if pal { (-1.0, 1.0) } else { (0.0, 1.5) },
             mtf_deemp_feedforward: ff,
             veq_max_freq: if pal { 3.6e6 } else { 2.8e6 },
             mtf_deemp_ff_db: ff_db,
             warmup_run: None,
             last_spec_hard_reset: false,
+            agc_adjusted_last: false,
+            servo_target_cache: None,
+            two_t_gain_cache: None,
         }
     }
 }
@@ -248,19 +310,22 @@ fn np_interp_scalar(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
     fp[fp.len() - 1]
 }
 
+/// Per-field VITS servo measures (2T ratio and multiburst), pure over the
+/// field plus the `mtf_2t_servo` switch, so stage 2 can run it on a helper
+/// thread without borrowing the decoder.
+pub(crate) fn stage2_measures(two_t_servo: bool, field: &Field) -> VitsMeasures {
+    let two_t = if two_t_servo {
+        crate::decode::metrics::measure_its_2t_ratio(field)
+    } else {
+        None
+    };
+    let multiburst = crate::decode::metrics::measure_vits_multiburst(field);
+    VitsMeasures { two_t, multiburst }
+}
+
 impl super::Decoder {
     fn pal(&self) -> bool {
         self.spec.sys.pal
-    }
-
-    pub(crate) fn stage2_measures(&self, field: &Field) -> VitsMeasures {
-        let two_t = if self.calib.mtf_2t_servo {
-            crate::decode::metrics::measure_its_2t_ratio(field)
-        } else {
-            None
-        };
-        let multiburst = crate::decode::metrics::measure_vits_multiburst(field);
-        VitsMeasures { two_t, multiburst }
     }
 
     fn invalidate_cache(&mut self) {
@@ -288,19 +353,31 @@ impl super::Decoder {
         db
     }
 
-    fn servo_target(&self) -> f64 {
+    fn servo_target(&mut self) -> f64 {
+        let key = ((self.calib.imtf_strength * 1e6).round() / 1e6).to_bits();
+        if let Some((k, eq, v)) = &self.calib.servo_target_cache {
+            if *k == key && eq.as_deref() == self.calib.video_eq_auto.as_deref() {
+                return *v;
+            }
+        }
         let gain = self.spec.inverse_mtf_2t_peak_gain(self.calib.imtf_strength)
             * self.spec.video_eq_2t_peak_gain(self.calib.video_eq_auto.as_deref());
-        if !(gain > 0.0) {
-            1.0
-        } else {
-            1.0 / gain
-        }
+        let target = if !(gain > 0.0) { 1.0 } else { 1.0 / gain };
+        self.calib.servo_target_cache = Some((key, self.calib.video_eq_auto.clone(), target));
+        target
     }
 
-    fn mtf_servo_pooled(&self, samples: &[VitsSample], clip: bool) -> (f64, f64) {
-        let target = self.servo_target();
-        let gain = self.calib.mtf_servo_gain;
+    fn mtf_servo_pooled(
+        &mut self,
+        samples: &[VitsSample],
+        reference: ServoRef,
+        clip: bool,
+    ) -> (f64, f64) {
+        let (target, gain) = match reference {
+            ServoRef::Staircase => (0.0, self.calib.mtf_servo_gain),
+            ServoRef::Current => (self.servo_target(), self.calib.mtf_servo_gain),
+            ServoRef::TwoT => (self.servo_target(), MTF_2T_GAIN_PAL),
+        };
         let mut par_true = Vec::new();
         let mut par_false = Vec::new();
         for s in samples {
@@ -341,32 +418,88 @@ impl super::Decoder {
             return None;
         }
         if !field.dspicture.is_empty() {
+            if self.calib.mtf_servo_staircase {
+                if let Some((slope, _treads, _line)) =
+                    crate::decode::metrics::measure_staircase_linearity(field)
+                {
+                    let entry = VitsSample {
+                        key: field.readloc,
+                        level_used: field.mtf_level,
+                        ratio: slope,
+                        parity: field.is_first_field(),
+                    };
+                    pool_reading(
+                        &mut self.calib.servo_samples,
+                        field.readloc,
+                        entry,
+                        MTF_SERVO_KEEP,
+                        |s| s.key,
+                    );
+                }
+            }
             if let Some(&(ratio0, _)) = m2t {
                 let mut ratio = ratio0;
-                ratio /= self.spec.inverse_mtf_2t_peak_gain(field.decoded_imtf_strength);
-                ratio /= self.spec.video_eq_2t_peak_gain(field.decoded_video_eq.as_deref());
+                let key = ((field.decoded_imtf_strength * 1e6).round() / 1e6).to_bits();
+                let cached = match &self.calib.two_t_gain_cache {
+                    Some((k, eq, gi, ge))
+                        if *k == key && eq.as_deref() == field.decoded_video_eq.as_deref() =>
+                    {
+                        Some((*gi, *ge))
+                    }
+                    _ => None,
+                };
+                let (g_inv, g_eq) = match cached {
+                    Some(v) => v,
+                    None => {
+                        let gi = self
+                            .spec
+                            .inverse_mtf_2t_peak_gain(field.decoded_imtf_strength);
+                        let ge = self
+                            .spec
+                            .video_eq_2t_peak_gain(field.decoded_video_eq.as_deref());
+                        self.calib.two_t_gain_cache =
+                            Some((key, field.decoded_video_eq.clone(), gi, ge));
+                        (gi, ge)
+                    }
+                };
+                ratio /= g_inv;
+                ratio /= g_eq;
                 let entry = VitsSample {
                     key: field.readloc,
                     level_used: field.mtf_level,
                     ratio,
                     parity: field.is_first_field(),
                 };
-                pool_reading(
-                    &mut self.calib.servo_samples,
-                    field.readloc,
-                    entry,
-                    MTF_SERVO_KEEP,
-                    |s| s.key,
-                );
+                let pool = if self.calib.mtf_servo_staircase {
+                    &mut self.calib.servo_samples_2t
+                } else {
+                    &mut self.calib.servo_samples
+                };
+                pool_reading(pool, field.readloc, entry, MTF_SERVO_KEEP, |s| s.key);
             }
         }
         let horizon = self.calib.servo_pos
             - MTF_SERVO_MAX_AGE_FIELDS * self.bytes_per_field;
         self.calib.servo_samples.retain(|s| s.key as f64 >= horizon);
-        if self.calib.servo_samples.len() < self.mtf_min_samples() {
+        if self.calib.mtf_servo_staircase {
+            self.calib.servo_samples_2t.retain(|s| s.key as f64 >= horizon);
+            let samples = self.calib.servo_samples.clone();
+            let pulse = self.calib.servo_samples_2t.clone();
+            let chosen = self.mtf_servo_choose(
+                &samples,
+                &pulse,
+                self.calib.mtf_servo_min_samples,
+                MTF_SERVO_MIN_SAMPLES,
+            )?;
+            self.calib.servo_handed_over = chosen.1;
+            self.calib.servo_engaged = true;
+            return Some(chosen.0);
+        }
+        if self.calib.servo_samples.len() < self.calib.mtf_servo_min_samples {
             return None;
         }
-        let (estimate, scatter) = self.mtf_servo_pooled(&self.calib.servo_samples.clone(), true);
+        let samples = self.calib.servo_samples.clone();
+        let (estimate, scatter) = self.mtf_servo_pooled(&samples, ServoRef::Current, true);
         if scatter > self.calib.mtf_servo_scatter {
             return None;
         }
@@ -374,8 +507,92 @@ impl super::Decoder {
         Some(estimate)
     }
 
-    fn mtf_min_samples(&self) -> usize {
-        if self.pal() { MTF_SERVO_MIN_SAMPLES } else { MTF_SERVO_MIN_SAMPLES }
+    /// Port of 8.0 `_mtf_servo_choose`: the PAL staircase reference's level
+    /// from its pool and the 2T pool it hands over to.
+    fn mtf_servo_choose(
+        &mut self,
+        staircase: &[VitsSample],
+        pulse: &[VitsSample],
+        min_staircase: usize,
+        min_pulse: usize,
+    ) -> Option<(f64, bool)> {
+        if staircase.len() < min_staircase {
+            return None;
+        }
+        let (raw, scatter) = self.mtf_servo_pooled(staircase, ServoRef::Staircase, false);
+        if scatter > self.calib.mtf_servo_scatter {
+            return None;
+        }
+        let (lo, hi) = self.calib.mtf_servo_clip;
+        let margin = if self.calib.servo_handed_over {
+            MTF_LINEARITY_HANDBACK
+        } else {
+            0.0
+        };
+        if raw >= lo + margin && raw <= hi - margin {
+            return Some((raw, false));
+        }
+        if pulse.len() >= min_pulse {
+            let (level, spread) = self.mtf_servo_pooled(pulse, ServoRef::TwoT, true);
+            if spread <= MTF_2T_SCATTER_PAL {
+                return Some((level, true));
+            }
+        }
+        Some((raw.clamp(lo, hi), self.calib.servo_handed_over))
+    }
+
+    fn check_luma_level(&mut self, field: &Field) {
+        if !self.calib.luma_level_servo {
+            return;
+        }
+        if let Some((level, _line)) = crate::decode::metrics::measure_its_white_level(field) {
+            pool_reading(
+                &mut self.calib.level_samples,
+                field.readloc,
+                (field.readloc, level),
+                LEVEL_KEEP,
+                |s| s.0,
+            );
+        }
+        let horizon =
+            self.calib.servo_pos - LEVEL_MAX_AGE_FIELDS * self.bytes_per_field;
+        self.calib.level_samples.retain(|s| s.0 as f64 >= horizon);
+        let need = if !self.calib.level_calibrated {
+            3
+        } else {
+            LEVEL_MIN_SAMPLES
+        };
+        if self.calib.level_samples.len() < need {
+            return;
+        }
+        let white = crate::decode::metrics::median(
+            self.calib.level_samples.iter().map(|s| s.1).collect(),
+        );
+        let gain = (ITS_WHITE_NOMINAL_IRE / white)
+            .clamp(1.0 - LEVEL_CLAMP, 1.0 + LEVEL_CLAMP);
+        let current = self.calib.luma_level_gain;
+        if (gain - current).abs() < LEVEL_DEADBAND {
+            self.calib.level_calibrated = true;
+            return;
+        }
+        if self.calib.level_calibrated && self.fields_written > 0 {
+            if let Some(last) = self.calib.level_last_adopt {
+                if self.calib.servo_pos - last
+                    < LEVEL_MIN_ADOPT_FIELDS * self.bytes_per_field
+                {
+                    return;
+                }
+            }
+            self.calib.level_last_adopt = Some(self.calib.servo_pos);
+        }
+        tracing::debug!(
+            "VITS white level servo: white bar {:.2} IRE, luminance gain {:.4} → {:.4}",
+            white,
+            current,
+            gain
+        );
+        self.calib.level_calibrated = true;
+        self.calib.luma_level_gain = gain;
     }
 
     fn readout_measurement(&self) -> Option<(String, f64, f64, f64)> {
@@ -435,7 +652,11 @@ impl super::Decoder {
     pub(crate) fn check_mtf(&mut self, field: &Field, m2t: Option<&(f64, usize)>) -> bool {
         let estimate = self.mtf_servo_estimate(field, m2t);
         let mut servo_source = true;
-        let mut source = "2T servo".to_string();
+        let mut source = if self.calib.mtf_servo_staircase {
+            "staircase linearity servo".to_string()
+        } else {
+            "2T servo".to_string()
+        };
         let mut deadband = self.calib.mtf_servo_deadband;
         let mut estimate = estimate;
         if estimate.is_none() && self.calib.servo_engaged && !self.calib.servo_samples.is_empty() {
@@ -882,6 +1103,9 @@ impl super::Decoder {
             Self::push_ratio(&mut self.calib.pilot_ratios, metrics.pilot_sideband_ratio, keep);
         }
         let agc_adjusted = self.adjust_agc(field);
+        // 8.0 `calibrate`: `_agc_adjusted_last` drives the redo path's worker
+        // respawn (and its INFO record).
+        self.calib.agc_adjusted_last = agc_adjusted;
         if agc_adjusted {
             self.calib.deemp_burst_samples.clear();
             self.calib.deemp_burst_offset = None;
@@ -910,10 +1134,12 @@ impl super::Decoder {
         if changed {
             // Pooled staircase readings span different channels once a
             // parameter moves; mirror 8.0 calibrate_field's clear and only
-            // update chroma DG on an unchanged committed field.
+            // update chroma DG / luma level on an unchanged committed field.
             self.calib.dg_samples.clear();
+            self.calib.level_samples.clear();
         } else {
             self.check_chroma_dg(field);
+            self.check_luma_level(field);
         }
         changed
     }
@@ -995,14 +1221,53 @@ impl super::Decoder {
         self.calib.chroma_dg_phase = phase;
     }
 
-    fn mtf_servo_settled(&self) -> bool {
+    fn mtf_servo_settled(&mut self) -> bool {
         if !self.calib.mtf_2t_servo || self.calib.servo_samples.is_empty() {
             return true;
         }
-        if self.calib.servo_samples.len() < MTF_SERVO_MIN_SAMPLES {
+        if self.calib.servo_samples.len() < self.calib.mtf_servo_min_samples {
             return false;
         }
-        let (_, scatter) = self.mtf_servo_pooled(&self.calib.servo_samples, true);
+        if self.calib.mtf_servo_staircase {
+            let samples = self.calib.servo_samples.clone();
+            let pulse = self.calib.servo_samples_2t.clone();
+            if self
+                .mtf_servo_choose(
+                    &samples,
+                    &pulse,
+                    self.calib.mtf_servo_min_samples,
+                    MTF_SERVO_MIN_SAMPLES,
+                )
+                .is_none()
+            {
+                return true;
+            }
+            let here: Vec<VitsSample> = self
+                .calib
+                .servo_samples
+                .iter()
+                .filter(|s| s.level_used == self.mtf_level)
+                .cloned()
+                .collect();
+            let here_2t: Vec<VitsSample> = self
+                .calib
+                .servo_samples_2t
+                .iter()
+                .filter(|s| s.level_used == self.mtf_level)
+                .cloned()
+                .collect();
+            let chosen = self.mtf_servo_choose(
+                &here,
+                &here_2t,
+                MTF_SERVO_SETTLE_SAMPLES,
+                MTF_SERVO_SETTLE_SAMPLES,
+            );
+            return chosen.is_some_and(|(e, _)| {
+                (e - self.mtf_level).abs() < self.calib.mtf_servo_deadband
+            });
+        }
+        let samples = self.calib.servo_samples.clone();
+        let (_, scatter) = self.mtf_servo_pooled(&samples, ServoRef::Current, true);
         if scatter > self.calib.mtf_servo_scatter {
             return true;
         }
@@ -1016,7 +1281,7 @@ impl super::Decoder {
         if here.len() < MTF_SERVO_SETTLE_SAMPLES {
             return false;
         }
-        let (estimate, _) = self.mtf_servo_pooled(&here, true);
+        let (estimate, _) = self.mtf_servo_pooled(&here, ServoRef::Current, true);
         (estimate - self.mtf_level).abs() < self.calib.mtf_servo_deadband
     }
 
@@ -1074,7 +1339,7 @@ impl super::Decoder {
         moved
     }
 
-    pub(crate) fn warmup_should_stop(&self, stable: usize, seen: usize) -> bool {
+    pub(crate) fn warmup_should_stop(&mut self, stable: usize, seen: usize) -> bool {
         let full_pass = self.calib.warmup_min_fields > 0;
         let stable_needed = if full_pass { WARMUP_STABLE_FIELDS } else { 2 };
         self.calib.deemp_calibrated

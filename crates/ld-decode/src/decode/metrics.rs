@@ -60,13 +60,24 @@ fn std_pop(v: &[f64]) -> f64 {
     var_pop(v).sqrt()
 }
 
+thread_local! {
+    /// One planner per thread, so repeated small FFTs (the multiburst window
+    /// scan runs ~100 of length 44 per line) reuse their plans instead of
+    /// factoring and building twiddles for every call. Plans are deterministic
+    /// for a given length, so the output is bit-identical to a fresh planner.
+    static FFT_PLANNER: std::cell::RefCell<FftPlanner<f64>> =
+        std::cell::RefCell::new(FftPlanner::new());
+}
+
 fn fft_complex(x: &mut [Complex64], inverse: bool) {
-    let mut planner = FftPlanner::<f64>::new();
-    let fft = if inverse {
-        planner.plan_fft_inverse(x.len())
-    } else {
-        planner.plan_fft_forward(x.len())
-    };
+    let fft = FFT_PLANNER.with(|p| {
+        let mut planner = p.borrow_mut();
+        if inverse {
+            planner.plan_fft_inverse(x.len())
+        } else {
+            planner.plan_fft_forward(x.len())
+        }
+    });
     fft.process(x);
     if inverse {
         let n = x.len() as f64;
@@ -316,6 +327,54 @@ pub(crate) fn measure_its_2t_ratio(field: &Field) -> Option<(f64, usize)> {
             continue;
         }
         return Some((ratio, line));
+    }
+    None
+}
+
+/// Port of `metrics.measure_its_white_level`: the ITS white bar above its
+/// blanking baseline, in IRE, read from the line `measure_its_2t_ratio`
+/// accepts. Returns (level_ire, line).
+pub(crate) fn measure_its_white_level(field: &Field) -> Option<(f64, usize)> {
+    let found = measure_its_2t_ratio(field)?;
+    let line = found.1;
+    let pal = field.spec.sys.pal;
+    let (bar_win, base_win) = if pal {
+        ((13.0, 19.0), (22.2, 24.4))
+    } else {
+        ((18.0, 28.0), (31.0, 33.0))
+    };
+    let median_win = |w: (f64, f64)| -> Option<f64> {
+        let sl = field.lineslice_tbc(line, Some(w.0), Some(w.1 - w.0));
+        let row = output_to_ire_row(field, sl)?;
+        if row.is_empty() {
+            return None;
+        }
+        Some(median(row))
+    };
+    Some((median_win(bar_win)? - median_win(base_win)?, line))
+}
+
+/// Port of `decoder.measure_staircase_linearity`: the modulated staircase's
+/// linearity slope from `dspicture`. Returns (slope_per_ire, treads, line).
+pub(crate) fn measure_staircase_linearity(field: &Field) -> Option<(f64, usize, usize)> {
+    let pal = field.spec.sys.pal;
+    let (default_lines, on_first): (&[usize], bool) = if pal {
+        (&[19, 18, 20], false)
+    } else {
+        (&[20, 19, 13], true)
+    };
+    if field.is_first_field() != on_first || field.dspicture.is_empty() {
+        return None;
+    }
+    let fs_mhz = field.spec.sys_outfreq;
+    for &line in default_lines {
+        let sl = field.lineslice_tbc(line, None, None);
+        let Some(row) = output_to_ire_row(field, sl) else {
+            continue;
+        };
+        if let Some((slope, treads)) = staircase_linearity(&row, fs_mhz) {
+            return Some((slope, treads, line));
+        }
     }
     None
 }

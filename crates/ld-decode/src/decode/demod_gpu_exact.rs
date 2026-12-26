@@ -1,51 +1,48 @@
-//! `--gpu`: the whole FM demodulator on an OpenCL device, computing **the
-//! reference's arithmetic** and so producing the CPU kernel's bytes.
+//! `--gpu`: the ld-decode 8.0 FM demodulator on an OpenCL device, computing
+//! **the reference's arithmetic** and so producing the CPU kernel's bytes.
 //!
-//! This is the bit-exact GPU path. It is [`super::demodblock::demod_block_cpu`]
-//! moved onto the device operation for operation:
+//! This is [`super::demodblock::demod_block_cpu`] moved onto the device
+//! operation for operation:
 //!
-//! - every transform runs ducc's own 1-D plan (`ducc_gpu`, from `ducc_plan`),
-//!   not a different FFT: `rfft` + reflection for `fft_real_full`, the full
-//!   complex inverse for `hilbert`/EFM, and the half-spectrum `c2r` for `rfhpf`
-//!   and the three `FVideo` channels;
-//! - every filter product is numpy's complex multiply, i.e. two rounded
-//!   products and one FMA each (`fmaddsub`), not a 4-product form;
+//! - every double transform runs ducc's own 1-D plan (`ducc_gpu`, from
+//!   `ducc_plan`); the 8.0 half-rate chain's single-precision transforms run
+//!   the same plans with float arithmetic (`ducc_gpu32`), matching
+//!   `rfft_f32` / `irfft_f32_batch_rows_strided` bit for bit;
+//! - every filter product is numpy's complex multiply (two rounded products
+//!   and one FMA each), in double for the RF products and in float for the
+//!   post-demod video stack;
 //! - the discriminator calls a device port of `optimized::ucrt_atan2`, so the
 //!   `atan2` bits are the ones the CPU's port produces;
-//! - nothing is re-centred: the discriminator emits absolute Hz, as the
-//!   reference does, so the post-demod filters see the values the reference
-//!   filters (the fast path's `f - c` / `+ c*H(0)` trick changes rounding).
+//! - the PAL audio-carrier test and the analog-audio stage 1 stay on the host:
+//!   the device gathers the required spectrum runs, and the host runs the same
+//!   `pal_bands_present` / `audio_stage1_half` helpers as the CPU kernel.
 //!
-//! **Fallback.** The `atan2` port declines NaN/inf/subnormal operands (it has
-//! no code for the scalings UCRT uses there). Rather than approximate them,
-//! the discriminator sets a per-block flag and the host recomputes that whole
-//! block with [`demod_block_cpu`] — so a declined operand cannot change an
-//! output byte, and `LD_GPU_EXACT_FALLBACK=1` reports how many blocks took the
-//! path. On a real capture it is zero (the discriminand is a product of
-//! spectrum bins: any block without signal gives exact zeros, which the port
-//! covers).
-//!
-//! The faster but differently-rounded Stockham/`atan2` implementation is
-//! `--gpu-fast` ([`super::demod_gpu`]).
-
-use std::sync::Mutex;
+//! **Fallback.** The `atan2` port declines NaN/inf/subnormal operands. Rather
+//! than approximate them, the discriminator sets a per-block flag and the host
+//! recomputes that whole block with [`demod_block_cpu`] — so a declined
+//! operand cannot change an output byte. `LD_GPU_EXACT_FALLBACK=1` reports how
+//! many blocks took the path.
 
 use anyhow::Result;
-use rustfft::num_complex::Complex64;
+use rustfft::num_complex::{Complex32, Complex64};
 
-use super::demodblock::{audio_stage1, kept_range, BlockDecode, DemodSpecRef, VideoChannels};
+use rayon::prelude::*;
+
+use super::demodblock::{
+    audio_stage1_half, kept_range, pal_band_ranges, BlockDecode,
+    DemodSpecRef, VideoChannels,
+};
 use super::ducc_gpu::{self, DuccGpu, PlanDev, Scratch};
-use super::ducc_plan::C2cPlan;
+use super::ducc_gpu32::{self, DuccGpu32, PlanDev32, RootsFlat32, Scratch32};
+use super::ducc_plan::{C2cPlan, UnityRoots};
 use crate::opencl::{Arg, Buffer, Gpu, Kernel, Pinned};
 use crate::optimized::ucrt_atan2::{ATAN_TBL_HI, ATAN_TBL_LO};
 
-/// Blocks per submission. Each block is ~10 buffers of `blocklen` complex
-/// values, so this bounds the device memory (~250 MB at 32) as well as the
-/// number of launches: one batch issues ~50 launches however many blocks it
-/// holds.
+/// Blocks per submission. Bounds device memory and the number of launches.
 const MAX_BATCH: usize = 32;
 
-/// The demodulator's own kernels. The transforms come from `ducc_gpu`.
+/// The demodulator's own kernels. The transforms come from `ducc_gpu` /
+/// `ducc_gpu32`; these are the 8.0 products, extras and extractor.
 const SOURCE: &str = r#"
 #pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
@@ -57,9 +54,9 @@ const SOURCE: &str = r#"
 // pi/2 and pi fix-ups keep their low bits. Every op sequence below is the CPU
 // port's, in the same order -- an equivalent regrouping is a different answer
 // (the table read order was once swapped and cost 1 ulp on 25% of samples).
-// `*ok` is cleared for the operand
-// classes the port declines (NaN/inf, subnormal operands, and the
-// subnormal-scaled ratio branch); the caller then reruns the block on the CPU.
+// `*ok` is cleared for the operand classes the port declines (NaN/inf,
+// subnormal operands, and the subnormal-scaled ratio branch); the caller then
+// reruns the block on the CPU.
 #define A_TINY 1e-08
 #define PI_LO 3.178650954705639e-08
 #define INV_256 0.00390625
@@ -155,11 +152,8 @@ inline double ucrt_atan2(double y, double x, int *ok,
   } else {
     int n = (int)(z * SCALE_256 + HALF);
     int idx = n - 16;
-    // The table arrays are named after the half of the value they hold, and
-    // UCRT adds them the other way round: the high part becomes the pair's
-    // `lo` and the low part is folded into the polynomial. Copying the CPU
-    // port's reads exactly (`t_lo <- HI`, `t_hi <- LO`) is what keeps the
-    // final `lo + hi` grouping -- and so its rounding -- identical.
+    // UCRT adds the split table the other way round: the high part becomes
+    // the pair's `lo` and the low part is folded into the polynomial.
     double t_lo = tbl_hi[idx];
     double t_hi = tbl_lo[idx];
     double m = ((double)n) * INV_256;
@@ -204,33 +198,38 @@ inline double2 npcmul(double2 a, double2 b)
 
 // --- kernels ---------------------------------------------------------------
 
-// H = X * RFVideo (* MTF power), E = X * Fefm (full length), and the first
-// `w` bins of the dropout-detection highpass product (half spectrum).
-__kernel void products(__global const double2 *x, __global const double2 *rfvideo,
-                       __global const double2 *mtfpow, const int use_pow,
-                       __global const double2 *fefm, __global const double2 *frfhpf,
-                       const int n, const int w,
-                       __global double2 *h, __global double2 *e, __global double2 *r)
+// 8.0 half-spectrum products: H(first demod_len bins) = X * RFVideo
+// (* FcutPAL if PAL carriers are present) (* MTF response), E = X * Fefm,
+// R = X * Frfhpf, all half spectra with row stride `w = blocklen/2+1`.
+__kernel void products80(__global const double2 *x, __global const double2 *rfvideo,
+                         __global const double2 *fcutpal, __global const int *pal_flag,
+                         const int use_cutpal,
+                         __global const double2 *mtf, const int use_mtf,
+                         __global const double2 *fefm, __global const double2 *frfhpf,
+                         const int n, const int w, const int demod_len,
+                         __global double2 *hfil, __global double2 *rsp, __global double2 *esp)
 {
   int k = get_global_id(0);
   int b = get_global_id(1);
-  if (k >= n) return;
+  if (k >= w) return;
   double2 v = x[(size_t)b * n + k];
-  double2 p = npcmul(v, rfvideo[k]);
-  if (use_pow) p = npcmul(p, mtfpow[k]);
-  h[(size_t)b * n + k] = p;
-  e[(size_t)b * n + k] = npcmul(v, fefm[k]);
-  if (k < w) r[(size_t)b * w + k] = npcmul(v, frfhpf[k]);
+  rsp[(size_t)b * w + k] = npcmul(v, frfhpf[k]);
+  esp[(size_t)b * w + k] = npcmul(v, fefm[k]);
+  double2 h = npcmul(v, rfvideo[k]);
+  if (use_cutpal && pal_flag[b] != 0) h = npcmul(h, fcutpal[k]);
+  if (use_mtf) h = npcmul(h, mtf[k]);
+  if (k < demod_len) hfil[(size_t)b * demod_len + k] = h;
 }
 
 // FM discriminator in absolute Hz, exactly as `unwrap_hilbert` computes it:
-// plain 4-product conjugate multiply (numba, not numpy), UCRT atan2, `+2pi` on
-// a negative phase, then `* freq_hz/2pi`. `demod[0]` stays 0.
-__kernel void discriminate(__global const double2 *hilb, __global double *raw,
-                           __global double *dclamp, __global const double *tbl_hi,
-                           __global const double *tbl_lo, const double scale,
-                           const double lo, const double hi, const int n,
-                           __global int *flags)
+// plain 4-product conjugate multiply, UCRT atan2, `+2pi` on a negative phase,
+// then `* freq_hz_demod/2pi`. `raw` keeps the unclipped value; `centred` is
+// `(clamp(v, lo, hi) - centre)` cast to float, i.e. the rfft_f32 input.
+__kernel void discriminate80(__global const double2 *hilb, __global double *raw,
+                             __global float *centred,
+                             __global const double *tbl_hi, __global const double *tbl_lo,
+                             const double scale, const double lo, const double hi,
+                             const double centre, const int n, __global int *flags)
 {
   int i = get_global_id(0);
   int b = get_global_id(1);
@@ -252,121 +251,283 @@ __kernel void discriminate(__global const double2 *hilb, __global double *raw,
     v = d < 0.0 ? (d + 6.283185307179586) * scale : d * scale;
   }
   raw[o] = v;
-  dclamp[o] = clamp(v, lo, hi);
+  centred[o] = (float)(clamp(v, lo, hi) - centre);
 }
 
-// The three post-demod half-spectrum products. `f` holds the three filters
-// back to back (`w` complex each); `y` is the full-length row, whose first `w`
-// bins are the half spectrum.
-__kernel void video_products(__global const double2 *y, __global const double2 *f,
-                             const int n, const int w, __global double2 *v)
-{
-  int k = get_global_id(0);
-  int b = get_global_id(1);
-  if (k >= w) return;
-  double2 x = y[(size_t)b * n + k];
-  size_t o = (size_t)b * 3 * w + k;
-  v[o] = npcmul(x, f[k]);
-  v[o + w] = npcmul(x, f[w + k]);
-  v[o + 2 * w] = npcmul(x, f[2 * w + k]);
-}
-
-// Spectrum bins the CPU's analog-audio stage reads: per block, `n` bins from
-// each of the four starts in `starts` (the same gather the fast path uses).
-__kernel void gather_bins(__global const double2 *x, __global const int *starts,
-                          const int n, const int nn, __global double2 *out)
+// Gather fixed-length runs from each block's block spectrum (row stride `n`
+// complex, valid bins 0..w-1): `out[b*nruns*run + r*run + i] = x[b*n + starts[r]+i]`.
+__kernel void gather_runs(__global const double2 *x, __global const int *starts,
+                          const int nruns, const int run, const int n, const int w,
+                          __global double2 *out)
 {
   int j = get_global_id(0);
   int b = get_global_id(1);
-  if (j >= 4 * n) return;
-  int run = j / n;
-  int i = j - run * n;
-  out[(size_t)b * 4 * n + j] = x[(size_t)b * nn + min(starts[run] + i, nn - 1)];
+  int total = nruns * run;
+  if (j >= total) return;
+  int r = j / run;
+  int i = j - r * run;
+  int idx = starts[r] + i;
+  if (idx > w - 1) idx = w - 1;
+  if (idx < 0) idx = 0;
+  out[(size_t)b * total + j] = x[(size_t)b * n + idx];
 }
 
-// Cut and pack every output channel of the batch.
-__kernel void extract(__global const double *vreal, __global const double *rf,
-                      __global const double *raw, __global const double2 *efm,
-                      const int n, const int cstart, const int clen,
-                      const int rstart, const int rlen,
-                      __global float *o_demod, __global float *o_05,
-                      __global float *o_burst, __global float *o_raw,
-                      __global float *o_rfhpf, __global short *o_efm)
+// Add each channel's DC gain, cut and pack the batch, rebuild demod_raw from
+// the unclipped f64 discriminator output, and clamp EFM from its f64 real row.
+__kernel void extract80(__global const float *vreal, __global const float *dc,
+                        const int channels, const int n, const int cstart, const int clen,
+                        __global const double *rf, const int rstart, const int rlen,
+                        __global const double *raw, const int demod_len,
+                        __global const double *efm,
+                        __global float *o_demod, __global float *o_05,
+                        __global float *o_burst, __global float *o_pilot,
+                        __global float *o_raw, __global float *o_rfhpf,
+                        __global short *o_efm)
 {
   int j = get_global_id(0);
   int b = get_global_id(1);
   if (j < clen) {
     int i = cstart + j;
     size_t o = (size_t)b * clen + j;
-    o_demod[o] = (float)vreal[(size_t)(b * 3) * n + i];
-    o_05[o] = (float)vreal[(size_t)(b * 3 + 1) * n + i];
-    o_burst[o] = (float)vreal[(size_t)(b * 3 + 2) * n + i];
-    o_raw[o] = (float)raw[(size_t)b * n + i];
-    o_efm[o] = convert_short_rtz(clamp(efm[(size_t)b * n + i].x, -32768.0, 32767.0));
+    size_t base = (size_t)b * channels * n;
+    o_demod[o] = vreal[base + i] + dc[0];
+    o_05[o] = vreal[base + n + i] + dc[1];
+    o_burst[o] = vreal[base + 2 * n + i] + dc[2];
+    if (channels > 3) o_pilot[o] = vreal[base + 3 * n + i] + dc[3];
+    int m = (i & 1) ? ((i == n - 1) ? demod_len - 1 : (i >> 1) + 1) : (i >> 1);
+    o_raw[o] = (float)raw[(size_t)b * demod_len + m];
+    o_efm[o] = convert_short_rtz(clamp(efm[(size_t)b * n + i], -32768.0, 32767.0));
   }
   if (j < rlen) {
     o_rfhpf[(size_t)b * rlen + j] = (float)rf[(size_t)b * n + rstart + j];
   }
 }
+
+// Widen the uploaded f32 samples to f64 (f32 -> f64 is exact, as on the CPU).
+__kernel void widen80(__global const float *in, __global double *out, const int total)
+{
+  int i = get_global_id(0);
+  if (i >= total) return;
+  out[i] = (double)in[i];
+}
+
+// Zero the per-block discriminator flags before a batch.
+__kernel void clear_flags(__global int *flags, const int nb)
+{
+  int b = get_global_id(0);
+  if (b < nb) flags[b] = 0;
+}
+
+// PAL audio-carrier presence test, the CPU path's arithmetic per block:
+// np_abs -> mag*mag -> numpy pairwise sum / len, then the 5x carrier-vs-flank
+// threshold over each group of three runs.
+inline double palmag2(double2 z)
+{
+  double x = fabs(z.x);
+  double y = fabs(z.y);
+  double hi = x >= y ? x : y;
+  double lo = x >= y ? y : x;
+  if (hi == 0.0) return 0.0;
+  if (isinf(hi)) return INFINITY;
+  double q = lo / hi;
+  double mag = hi * sqrt(fma(q, q, 1.0));
+  return mag * mag;
+}
+
+inline double palpsumsmall(__global const double2 *x, const int base, const int start,
+                           const int len, const int w)
+{
+  if (len < 8) {
+    double res = -0.0;
+    for (int i = 0; i < len; i++) {
+      int idx = start + i;
+      if (idx > w - 1) idx = w - 1;
+      if (idx < 0) idx = 0;
+      res += palmag2(x[base + idx]);
+    }
+    return res;
+  }
+  double r[8];
+  for (int k = 0; k < 8; k++) {
+    int idx = start + k;
+    if (idx > w - 1) idx = w - 1;
+    if (idx < 0) idx = 0;
+    r[k] = palmag2(x[base + idx]);
+  }
+  int i = 8;
+  int limit = len - (len % 8);
+  for (; i < limit; i += 8) {
+    for (int k = 0; k < 8; k++) {
+      int idx = start + i + k;
+      if (idx > w - 1) idx = w - 1;
+      if (idx < 0) idx = 0;
+      r[k] += palmag2(x[base + idx]);
+    }
+  }
+  double res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+  for (; i < len; i++) {
+    int idx = start + i;
+    if (idx > w - 1) idx = w - 1;
+    if (idx < 0) idx = 0;
+    res += palmag2(x[base + idx]);
+  }
+  return res;
+}
+
+// numpy pairwise_sum_f64 over the band, split order preserved; an explicit
+// stack because this OpenCL build rejects recursive calls.
+inline double palpsumband(__global const double2 *x, const int base, const int start,
+                          const int len, const int w)
+{
+  int ss[24];
+  int sl[24];
+  int st[24];
+  double rs[24];
+  int top = 0;
+  int rtop = -1;
+  ss[0] = start;
+  sl[0] = len;
+  st[0] = 0;
+  while (top >= 0) {
+    if (st[top] == 1) {
+      top--;
+      double right = rs[rtop--];
+      double left = rs[rtop--];
+      rs[++rtop] = left + right;
+      continue;
+    }
+    int l = sl[top];
+    if (l <= 128) {
+      double v = palpsumsmall(x, base, ss[top], l, w);
+      top--;
+      rs[++rtop] = v;
+    } else {
+      int s = ss[top];
+      st[top] = 1;
+      int n2 = l / 2;
+      n2 -= n2 % 8;
+      top++;
+      ss[top] = s + n2;
+      sl[top] = l - n2;
+      st[top] = 0;
+      top++;
+      ss[top] = s;
+      sl[top] = n2;
+      st[top] = 0;
+    }
+  }
+  return rs[rtop];
+}
+
+__kernel void pal_power(__global const double2 *x, __global const int *starts,
+                        __global const int *lens, const int nruns,
+                        const int n, const int w, const int nb, __global int *flags)
+{
+  int b = get_global_id(0);
+  if (b >= nb) return;
+  int base = b * n;
+  int ok = 1;
+  for (int c = 0; c + 3 <= nruns; c += 3) {
+    double pw[3];
+    for (int r = 0; r < 3; r++) {
+      int rr = c + r;
+      int len = lens[rr];
+      if (len <= 0) {
+        pw[r] = NAN;
+      } else {
+        pw[r] = palpsumband(x, base, starts[rr], len, w) / (double)len;
+      }
+    }
+    double carrier = pw[0];
+    double flank = (pw[1] + pw[2]) / 2.0;
+    if (carrier < 5.0 * flank) { ok = 0; break; }
+  }
+  flags[b] = ok;
+}
 "#;
 
-/// Per-decoder device state: the plan, its buffers and the demod kernels.
+/// Per-decoder device state.
 struct State {
-    /// The transforms' harness. Its queue is the *only* one this path uses:
-    /// every upload, kernel and download must be ordered against the plan's
-    /// launches, and two queues from the same context are not ordered against
-    /// each other (the first cut uploaded on one and transformed on the other,
-    /// so a batch could transform the previous batch's samples).
+    // Double-precision transform harness and its buffers (indices into `dg`).
     dg: DuccGpu,
     plan_n: PlanDev,
     plan_h: PlanDev,
     sc: Scratch,
-    // Persistent buffers, by index into `dg`.
+    smp32: usize,
     smp: usize,
     xs: usize,
-    hs: usize,
-    es: usize,
-    rs: usize,
-    ys: usize,
-    vs: usize,
+    hfil: usize,
+    rsp: usize,
+    esp: usize,
     hilb: usize,
-    efmc: usize,
-    dcl: usize,
     raw: usize,
-    bins: usize,
-    cch3: usize,
-    cch1: usize,
-    vreal: usize,
+    cch: usize,
     rreal: usize,
-    flags: usize,
-    out_f: [usize; 5],
-    out_efm: usize,
-    // Filters and tables.
+    efmreal: usize,
+
+    // Single-precision transform harness and its buffers (indices into `dg32`).
+    dg32: DuccGpu32,
+    plan32_spass: PlanDev32,
+    plan32_vpass: PlanDev32,
+    plan32_inv: PlanDev32,
+    roots32_fwd: RootsFlat32,
+    roots32_inv: RootsFlat32,
+    sc32: Scratch32,
+    centred32: usize,
+    spec32: usize,
+    prod32: usize,
+    cch32: usize,
+    vout32: usize,
+    f_fvideo32: usize,
+    dc: usize,
+
+    // Plain buffers (same OpenCL context; passed directly to kernels).
     f_rfvideo: Buffer,
     f_mtfpow: Buffer,
     f_fefm: Buffer,
     f_frfhpf: Buffer,
-    f_fvideo: Buffer,
-    starts: Buffer,
+    f_fcutpal: Buffer,
     tbl_hi: Buffer,
     tbl_lo: Buffer,
-    // Demod kernels (their own program, launched on `q`).
+    flags: Buffer,
+    starts_audio: Buffer,
+    bins: Buffer,
+    starts_pal: Buffer,
+    pal_lens: Buffer,
+    pal_flags: Buffer,
+    out_f: [Buffer; 6],
+    out_efm: Buffer,
+
+    // Demod kernels (own program; launched on `dg.q`).
     k_products: Kernel,
-    k_bins: Kernel,
+    k_gather: Kernel,
     k_disc: Kernel,
-    k_video: Kernel,
     k_extract: Kernel,
+    k_widen: Kernel,
+    k_clear: Kernel,
+    k_pal: Kernel,
+
+    // Pinned transfer buffers.
     up: Pinned,
     down: Pinned,
+
+    // Configuration derived from the filters.
+    last_video32: Vec<Vec<Complex32>>,
+    last_dc: [f32; 4],
+    channels: usize,
+    audio_half: [usize; 2],
+    audio_run: usize,
+    pal_nruns: usize,
+    has_cutpal: bool,
     pow_level: Option<f64>,
 }
 
 pub(crate) struct GpuDemodExact {
     blocklen: usize,
-    state: Mutex<State>,
+    state: std::sync::Mutex<State>,
 }
 
-/// Complex values as bytes, in the device's `double2` layout.
+/// Complex f64 values as bytes, in the device's `double2` layout.
 fn cplx_bytes(v: &[Complex64]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 16);
     for c in v {
@@ -376,128 +537,280 @@ fn cplx_bytes(v: &[Complex64]) -> Vec<u8> {
     out
 }
 
+/// Complex f32 filter rows as bytes, in the device's `float2` layout.
+fn cplx32_bytes(v: &[Vec<Complex32>]) -> Vec<u8> {
+    let n: usize = v.iter().map(|r| r.len()).sum();
+    let mut out = Vec::with_capacity(n * 8);
+    for row in v {
+        for c in row {
+            out.extend_from_slice(&c.re.to_ne_bytes());
+            out.extend_from_slice(&c.im.to_ne_bytes());
+        }
+    }
+    out
+}
+
+/// Copy a byte run as `f32` (an aligned reinterpret + memcpy when the pinned
+/// address allows it, the element-wise parse otherwise).
+fn f32_vec(b: &[u8]) -> Vec<f32> {
+    if b.len() % 4 == 0 && (b.as_ptr() as usize) % 4 == 0 {
+        let src = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const f32, b.len() / 4) };
+        return src.to_vec();
+    }
+    parse_f32s(b)
+}
+
+fn i16_vec(b: &[u8]) -> Vec<i16> {
+    if b.len() % 2 == 0 && (b.as_ptr() as usize) % 2 == 0 {
+        let src = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const i16, b.len() / 2) };
+        return src.to_vec();
+    }
+    parse_i16s(b)
+}
+
+fn c64_view(b: &[u8], n: usize) -> Option<&[Complex64]> {
+    if b.len() >= n * 16 && (b.as_ptr() as usize) % 8 == 0 {
+        Some(unsafe { std::slice::from_raw_parts(b.as_ptr() as *const Complex64, n) })
+    } else {
+        None
+    }
+}
+
+fn parse_f32s(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4)
+        .map(|w| f32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
+        .collect()
+}
+
+fn parse_i16s(b: &[u8]) -> Vec<i16> {
+    b.chunks_exact(2)
+        .map(|w| i16::from_ne_bytes([w[0], w[1]]))
+        .collect()
+}
+
+fn parse_c64s(b: &[u8]) -> Vec<Complex64> {
+    b.chunks_exact(16)
+        .map(|w| {
+            Complex64::new(
+                f64::from_ne_bytes(w[..8].try_into().unwrap()),
+                f64::from_ne_bytes(w[8..].try_into().unwrap()),
+            )
+        })
+        .collect()
+}
+
 impl GpuDemodExact {
     pub(crate) fn new(spec: &DemodSpecRef) -> Result<Self> {
         let n = spec.blocklen;
-        anyhow::ensure!(n % 16 == 0, "GPU demod needs blocklen divisible by 16 (got {n})");
+        anyhow::ensure!(
+            n % 32 == 0 && (n / 2).is_power_of_two(),
+            "GPU demod needs blocklen/2 a power of two (got {n})"
+        );
         let nh = n / 2;
         let w = nh + 1;
+        let demod_len = n / 2;
+        let kh = n / 4 + 1;
         let gpu = Gpu::get()?;
-        let names = ["products", "discriminate", "video_products", "gather_bins", "extract"];
-        let ks = gpu
-            .kernels(SOURCE, &format!("-DN={n}"), &names)?
-            .into_iter()
-            .collect::<Vec<_>>();
-        let mut ks = ks.into_iter();
-        let mut k = || ks.next().unwrap();
-        let (k_products, k_disc, k_video, k_bins, k_extract) = (k(), k(), k(), k(), k());
+
+        let names = [
+            "products80",
+            "discriminate80",
+            "gather_runs",
+            "extract80",
+            "widen80",
+            "clear_flags",
+            "pal_power",
+        ];
+        let mut ks = gpu
+            .kernels(SOURCE, "", &names)?
+            .into_iter();
+        let mut k = || ks.next().expect("kernel count");
+        let (k_products, k_disc, k_gather, k_extract, k_widen, k_clear, k_pal) =
+            (k(), k(), k(), k(), k(), k(), k());
+
+        let f = spec.filters;
+        let channels = f.fvideo_rfft32.len();
+        anyhow::ensure!(
+            channels == 3 || channels == 4,
+            "GPU demod expects 3 or 4 single-precision video filter rows (got {channels})"
+        );
+        anyhow::ensure!(
+            f.frfhpf_half.len() == w && f.rfvideo_half.len() == w && f.fefm_half.len() == w,
+            "8.0 half-spectrum filters must have blocklen/2+1 = {w} bins"
+        );
+        anyhow::ensure!(
+            f.fvideo_rfft32.iter().all(|r| r.len() == kh),
+            "single-precision video filters must have blocklen/4+1 = {kh} bins"
+        );
 
         let mut dg = DuccGpu::new(&gpu)?;
         let plan_n = PlanDev::build(&mut dg, &C2cPlan::new(n))?;
         let plan_h = PlanDev::build(&mut dg, &C2cPlan::new(nh))?;
-        let sc = Scratch::alloc(&mut dg, 3 * MAX_BATCH, nh)?;
+        let sc = Scratch::alloc(&mut dg, MAX_BATCH, nh)?;
+
+        // Single- and double-precision kernels share one in-order queue, so
+        // everything from the upload to the extract pipelines without host
+        // waits.
+        let mut dg32 = DuccGpu32::new_with_queue(&gpu, dg.q.clone())?;
+        // rfft_f32 input length is demod_len (blocklen/2); its inner c2c is
+        // half that.
+        let (ps32, pv32) = C2cPlan::vecpass4(demod_len / 2);
+        let plan32_spass = PlanDev32::build(&mut dg32, &ps32)?;
+        let plan32_vpass = PlanDev32::build(&mut dg32, &pv32)?;
+        let plan32_inv = PlanDev32::build(&mut dg32, &C2cPlan::new(n / 2))?;
+        let roots32_fwd = RootsFlat32::upload(&mut dg32, &UnityRoots::new(n / 2))?;
+        let roots32_inv = RootsFlat32::upload(&mut dg32, &UnityRoots::new(n))?;
+        let sc32 = Scratch32::alloc(&mut dg32, MAX_BATCH * channels, nh)?;
 
         let bt = MAX_BATCH;
         let alloc = |dg: &mut DuccGpu, bytes: usize| dg.alloc(bytes);
+        let smp32 = alloc(&mut dg, bt * n * 4)?;
         let smp = alloc(&mut dg, bt * n * 8)?;
         let xs = alloc(&mut dg, bt * n * 16)?;
-        let hs = alloc(&mut dg, bt * n * 16)?;
-        let es = alloc(&mut dg, bt * n * 16)?;
-        let rs = alloc(&mut dg, bt * w * 16)?;
-        let ys = alloc(&mut dg, bt * n * 16)?;
-        let vs = alloc(&mut dg, bt * 3 * w * 16)?;
-        let hilb = alloc(&mut dg, bt * n * 16)?;
-        let efmc = alloc(&mut dg, bt * n * 16)?;
-        let dcl = alloc(&mut dg, bt * n * 8)?;
-        let raw = alloc(&mut dg, bt * n * 8)?;
-        let cch3 = alloc(&mut dg, 3 * bt * nh * 16)?;
-        let cch1 = alloc(&mut dg, bt * nh * 16)?;
-        let vreal = alloc(&mut dg, 3 * bt * n * 8)?;
+        let hfil = alloc(&mut dg, bt * demod_len * 16)?;
+        let rsp = alloc(&mut dg, bt * w * 16)?;
+        let esp = alloc(&mut dg, bt * w * 16)?;
+        let hilb = alloc(&mut dg, bt * demod_len * 16)?;
+        let raw = alloc(&mut dg, bt * demod_len * 8)?;
+        let cch = alloc(&mut dg, bt * nh * 16)?;
         let rreal = alloc(&mut dg, bt * n * 8)?;
-        let flags = alloc(&mut dg, bt * 4)?;
-        let out_f = [
-            alloc(&mut dg, bt * n * 4)?,
-            alloc(&mut dg, bt * n * 4)?,
-            alloc(&mut dg, bt * n * 4)?,
-            alloc(&mut dg, bt * n * 4)?,
-            alloc(&mut dg, bt * n * 4)?,
-        ];
-        let out_efm = alloc(&mut dg, bt * n * 2)?;
+        let efmreal = alloc(&mut dg, bt * n * 8)?;
 
-        let q = gpu.queue()?;
-        let f = spec.filters;
-        let upload = |data: &[Complex64]| -> Result<Buffer> {
+        let centred32 = dg32.alloc(bt * demod_len * 4)?;
+        let spec32 = dg32.alloc(bt * kh * 8)?;
+        let prod32 = dg32.alloc(bt * channels * w * 8)?;
+        let cch32 = dg32.alloc(bt * channels * nh * 8)?;
+        let vout32 = dg32.alloc(bt * channels * n * 4)?;
+        let f_fvideo32 = dg32.alloc(channels * kh * 8)?;
+        let dc = dg32.alloc(16)?;
+
+        let upload64 = |data: &[Complex64]| -> Result<Buffer> {
             let bytes = cplx_bytes(data);
-            let b = gpu.buffer(bytes.len())?;
-            q.write(&b, 0, &bytes)?;
+            let b = gpu.buffer(bytes.len().max(16))?;
+            if !bytes.is_empty() {
+                dg.q.write(&b, 0, &bytes)?;
+            }
             Ok(b)
         };
-        let f_rfvideo = upload(&f.rfvideo)?;
-        let f_fefm = upload(&f.fefm)?;
-        let f_frfhpf = upload(&f.frfhpf_rfft)?;
-        let mut fvideo_bins = Vec::with_capacity(3 * w);
-        for ch in 0..3 {
-            fvideo_bins.extend_from_slice(&f.fvideo_rfft[ch][..w]);
+        let f_rfvideo = upload64(&f.rfvideo_half)?;
+        let f_fefm = upload64(&f.fefm_half)?;
+        let f_frfhpf = upload64(&f.frfhpf_half)?;
+        let f_mtfpow = gpu.buffer(w * 16)?;
+        let has_cutpal = f.fcutpal_half.is_some();
+        let f_fcutpal = match &f.fcutpal_half {
+            Some(fc) => upload64(fc)?,
+            None => gpu.buffer(16)?,
+        };
+        let video32 = cplx32_bytes(&f.fvideo_rfft32);
+        dg32.write(f_fvideo32, &video32)?;
+        let last_video32 = f.fvideo_rfft32.clone();
+        let mut dc_vals = [0.0f32; 4];
+        for (i, &v) in f.fvideo_rfft_dc.iter().enumerate().take(4) {
+            dc_vals[i] = v;
         }
-        let f_fvideo = upload(&fvideo_bins)?;
-        let f_mtfpow = gpu.buffer(n * 16)?;
-        let starts = gpu.buffer(16)?;
+        dg32.write(dc, &dc_vals)?;
+
         let tbl_hi = gpu.buffer(std::mem::size_of_val(&ATAN_TBL_HI))?;
         let tbl_lo = gpu.buffer(std::mem::size_of_val(&ATAN_TBL_LO))?;
-        q.write(&tbl_hi, 0, &ATAN_TBL_HI[..])?;
-        q.write(&tbl_lo, 0, &ATAN_TBL_LO[..])?;
+        dg.q.write(&tbl_hi, 0, &ATAN_TBL_HI[..])?;
+        dg.q.write(&tbl_lo, 0, &ATAN_TBL_LO[..])?;
 
-        // The audio band's bin count decides the gather width.
-        let run = (0..2)
-            .map(|ch| spec.filters.audio[ch].nbins / 2)
-            .max()
-            .unwrap_or(0);
-        let bins = alloc(&mut dg, bt * 4 * run * 16)?;
+        let audio_half = [f.audio[0].nbins / 2, f.audio[1].nbins / 2];
+        let audio_run = audio_half[0].max(audio_half[1]) + 1;
+        let starts_audio = gpu.buffer(8)?;
+        let bins = gpu.buffer(bt * 2 * audio_run * 16)?;
+
+        let pal_ranges = pal_band_ranges(spec, w);
+        let pal_nruns = pal_ranges.len();
+        let starts_pal = gpu.buffer((pal_nruns * 4).max(16))?;
+        let pal_lens = gpu.buffer((pal_nruns * 4).max(16))?;
+        if pal_nruns > 0 {
+            let starts: Vec<i32> = pal_ranges.iter().map(|&(lo, _)| lo as i32).collect();
+            let lens: Vec<i32> = pal_ranges.iter().map(|&(lo, hi)| (hi - lo) as i32).collect();
+            dg.q.write(&starts_pal, 0, &starts)?;
+            dg.q.write(&pal_lens, 0, &lens)?;
+        }
+        let audio_starts_v = [f.audio[0].lowbin as i32, f.audio[1].lowbin as i32];
+        dg.q.write(&starts_audio, 0, &audio_starts_v[..])?;
+        let pal_flags = gpu.buffer((bt * 4).max(16))?;
+
+        let flags = gpu.buffer(bt * 4)?;
+        let out_f = [
+            gpu.buffer(bt * n * 4)?,
+            gpu.buffer(bt * n * 4)?,
+            gpu.buffer(bt * n * 4)?,
+            gpu.buffer(bt * n * 4)?,
+            gpu.buffer(bt * n * 4)?,
+            gpu.buffer(bt * n * 4)?,
+        ];
+        let out_efm = gpu.buffer(bt * n * 2)?;
 
         let state = State {
             dg,
             plan_n,
             plan_h,
             sc,
+            smp32,
             smp,
             xs,
-            hs,
-            es,
-            rs,
-            ys,
-            vs,
+            hfil,
+            rsp,
+            esp,
             hilb,
-            efmc,
-            dcl,
             raw,
-            bins,
-            cch3,
-            cch1,
-            vreal,
+            cch,
             rreal,
-            flags,
-            out_f,
-            out_efm,
+            efmreal,
+            dg32,
+            plan32_spass,
+            plan32_vpass,
+            plan32_inv,
+            roots32_fwd,
+            roots32_inv,
+            sc32,
+            centred32,
+            spec32,
+            prod32,
+            cch32,
+            vout32,
+            f_fvideo32,
+            dc,
             f_rfvideo,
             f_mtfpow,
             f_fefm,
             f_frfhpf,
-            f_fvideo,
-            starts,
+            f_fcutpal,
             tbl_hi,
             tbl_lo,
+            flags,
+            starts_audio,
+            bins,
+            starts_pal,
+            pal_lens,
+            pal_flags,
+            out_f,
+            out_efm,
             k_products,
-            k_bins,
+            k_gather,
             k_disc,
-            k_video,
             k_extract,
+            k_widen,
+            k_clear,
+            k_pal,
             up: gpu.pinned(4)?,
             down: gpu.pinned(4)?,
+            last_video32,
+            last_dc: dc_vals,
+            channels,
+            audio_half,
+            audio_run,
+            pal_nruns,
+            has_cutpal,
             pow_level: None,
         };
         Ok(Self {
             blocklen: n,
-            state: Mutex::new(state),
+            state: std::sync::Mutex::new(state),
         })
     }
 
@@ -530,111 +843,213 @@ impl GpuDemodExact {
         let n = self.blocklen;
         let nh = n / 2;
         let w = nh + 1;
+        let demod_len = n / 2;
+        let kh = n / 4 + 1;
         let nb = blocks.len();
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let st = &mut *guard;
-        let dg = &st.dg;
-        let q = &dg.q;
-
-        // The block samples go up as f64: f32 -> f64 is exact, which is the
-        // conversion the CPU kernel makes.
-        st.up.ensure(nb * n * 8)?;
-        {
-            let dst = st.up.slice_mut::<f64>(nb * n);
-            for (row, b) in dst.chunks_exact_mut(n).zip(blocks) {
-                for (d, &v) in row.iter_mut().zip(&b.1[..n]) {
-                    *d = f64::from(v);
-                }
-            }
+        // Calibration can rebuild the video filter stack between fields;
+        // keep the device copy in step with the spec this batch uses.
+        if st.last_video32 != spec.filters.fvideo_rfft32 {
+            let video32 = cplx32_bytes(&spec.filters.fvideo_rfft32);
+            st.dg32.write(st.f_fvideo32, &video32)?;
+            st.last_video32.clone_from(&spec.filters.fvideo_rfft32);
         }
-        q.upload(dg.buf(st.smp), 0, &st.up, 0, nb * n * 8)?;
-
-        // 1. X = fft_real_full(samples)
-        ducc_gpu::r2c(dg, &st.plan_h, st.plan_n.roots(), &st.sc, nb, n, st.smp, st.xs, true)?;
-
-        // 2. H / EFM / rfhpf products.
+        let mut dc_vals = [0.0f32; 4];
+        for (i, &v) in spec.filters.fvideo_rfft_dc.iter().enumerate().take(4) {
+            dc_vals[i] = v;
+        }
+        if st.last_dc != dc_vals {
+            st.dg32.write(st.dc, &dc_vals)?;
+            st.last_dc = dc_vals;
+        }
+        // The MTF spectrum is written before the queue has any work.
         let use_pow = mtf_pow.is_some();
         if let Some(p) = mtf_pow {
             if st.pow_level != Some(mtf_level) {
-                q.write(&st.f_mtfpow, 0, &cplx_bytes(p))?;
+                st.dg.q.write(&st.f_mtfpow, 0, &cplx_bytes(p))?;
                 st.pow_level = Some(mtf_level);
             }
         }
+        let q = &st.dg.q;
+
+        // The block samples go up as f32 in the pinned buffer and widen to f64
+        // on the device (f32 -> f64 is exact, as on the CPU).
+        st.up.ensure(nb * n * 4)?;
+        {
+            let dst = st.up.slice_mut::<f32>(nb * n);
+            for (row, b) in dst.chunks_exact_mut(n).zip(blocks) {
+                row.copy_from_slice(&b.1[..n]);
+            }
+        }
+        q.upload(st.dg.buf(st.smp32), 0, &st.up, 0, nb * n * 4)?;
+        st.k_widen.args(&[
+            Arg::Buf(st.dg.buf(st.smp32)),
+            Arg::Buf(st.dg.buf(st.smp)),
+            Arg::I32((nb * n) as i32),
+        ])?;
+        q.launch_exact(&st.k_widen, &[nb * n])?;
+
+        // 1. X = rfft(samples) (half spectrum; only bins 0..w are read).
+        ducc_gpu::r2c(
+            &st.dg,
+            &st.plan_h,
+            st.plan_n.roots(),
+            &st.sc,
+            nb,
+            n,
+            st.smp,
+            st.xs,
+            false,
+        )?;
+
+        // PAL audio-carrier test on the device: the per-block band powers and
+        // the threshold write `pal_flag`, read later by `products80`.
+        let use_cutpal = st.has_cutpal;
+        if use_cutpal {
+            st.k_pal.args(&[
+                Arg::Buf(st.dg.buf(st.xs)),
+                Arg::Buf(&st.starts_pal),
+                Arg::Buf(&st.pal_lens),
+                Arg::I32(st.pal_nruns as i32),
+                Arg::I32(n as i32),
+                Arg::I32(w as i32),
+                Arg::I32(nb as i32),
+                Arg::Buf(&st.pal_flags),
+            ])?;
+            q.launch(&st.k_pal, &[nb], 64)?;
+        }
+
+        // 2. Analog-audio half-spectrum runs from X (gather only; stage 1 is
+        // on the host with the CPU kernel's helper).
+        st.k_gather.args(&[
+            Arg::Buf(st.dg.buf(st.xs)),
+            Arg::Buf(&st.starts_audio),
+            Arg::I32(2),
+            Arg::I32(st.audio_run as i32),
+            Arg::I32(n as i32),
+            Arg::I32(w as i32),
+            Arg::Buf(&st.bins),
+        ])?;
+        q.launch_exact(&st.k_gather, &[2 * st.audio_run, nb])?;
+
+        // 3. H / EFM / rfhpf products.
         st.k_products.args(&[
-            Arg::Buf(dg.buf(st.xs)),
+            Arg::Buf(st.dg.buf(st.xs)),
             Arg::Buf(&st.f_rfvideo),
+            Arg::Buf(&st.f_fcutpal),
+            Arg::Buf(&st.pal_flags),
+            Arg::I32(use_cutpal as i32),
             Arg::Buf(&st.f_mtfpow),
             Arg::I32(use_pow as i32),
             Arg::Buf(&st.f_fefm),
             Arg::Buf(&st.f_frfhpf),
             Arg::I32(n as i32),
             Arg::I32(w as i32),
-            Arg::Buf(dg.buf(st.hs)),
-            Arg::Buf(dg.buf(st.es)),
-            Arg::Buf(dg.buf(st.rs)),
+            Arg::I32(demod_len as i32),
+            Arg::Buf(st.dg.buf(st.hfil)),
+            Arg::Buf(st.dg.buf(st.rsp)),
+            Arg::Buf(st.dg.buf(st.esp)),
         ])?;
-        q.launch(&st.k_products, &[n, nb], 128)?;
+        q.launch(&st.k_products, &[w, nb], 128)?;
 
-        // Analog-audio bins, gathered from X while it is still live.
-        let audio_starts: Vec<i32> = (0..2)
-            .flat_map(|ch| {
-                let af = &spec.filters.audio[ch];
-                let half = af.nbins / 2;
-                [af.lowbin as i32, (n - af.lowbin - half) as i32]
-            })
-            .collect();
-        let half_bins: Vec<usize> = (0..2).map(|ch| spec.filters.audio[ch].nbins / 2).collect();
-        let run = half_bins[0].max(half_bins[1]);
-        q.write(&st.starts, 0, &audio_starts)?;
-        st.k_bins.args(&[
-            Arg::Buf(dg.buf(st.xs)),
-            Arg::Buf(&st.starts),
-            Arg::I32(run as i32),
-            Arg::I32(n as i32),
-            Arg::Buf(dg.buf(st.bins)),
-        ])?;
-        q.launch(&st.k_bins, &[4 * run, nb], 64)?;
+        // 4. hilbert = ifft(H[:demod_len]) (n = demod_len complex).
+        ducc_gpu::c2c_inverse(
+            &st.dg,
+            &st.plan_h,
+            &st.sc,
+            nb,
+            demod_len,
+            st.hfil,
+            st.hilb,
+        )?;
 
-        // 3. hilbert = ifft(H), efm_series = ifft(E): full complex inverses.
-        ducc_gpu::c2c_inverse(dg, &st.plan_n, &st.sc, nb, n, st.hs, st.hilb)?;
-        ducc_gpu::c2c_inverse(dg, &st.plan_n, &st.sc, nb, n, st.es, st.efmc)?;
+        // 5. rfhpf and EFM real inverses of length n (full half spectra).
+        ducc_gpu::c2r(
+            &st.dg,
+            &st.plan_h,
+            st.plan_n.roots(),
+            &st.sc,
+            st.cch,
+            nb,
+            n,
+            st.rsp,
+            st.rreal,
+        )?;
+        ducc_gpu::c2r(
+            &st.dg,
+            &st.plan_h,
+            st.plan_n.roots(),
+            &st.sc,
+            st.cch,
+            nb,
+            n,
+            st.esp,
+            st.efmreal,
+        )?;
 
-        // 4. Discriminator (UCRT atan2) in absolute Hz, and the clamp.
-        q.write(dg.buf(st.flags), 0, &vec![0i32; nb])?;
-        let scale = spec.freq_hz / std::f64::consts::TAU;
+        // 6. Discriminator (UCRT atan2), clamp and blanking centre -> f32.
+        st.k_clear.args(&[Arg::Buf(&st.flags), Arg::I32(nb as i32)])?;
+        q.launch(&st.k_clear, &[nb], 64)?;
+        let freq_hz_demod = spec.freq_hz / 2.0;
+        let scale = freq_hz_demod / std::f64::consts::TAU;
         let lo = 1_500_000.0;
-        let hi = spec.freq_hz * 0.75;
+        let hi = freq_hz_demod * 0.75;
+        let centre = spec.filters.fvideo_rfft_centre;
         st.k_disc.args(&[
-            Arg::Buf(dg.buf(st.hilb)),
-            Arg::Buf(dg.buf(st.raw)),
-            Arg::Buf(dg.buf(st.dcl)),
+            Arg::Buf(st.dg.buf(st.hilb)),
+            Arg::Buf(st.dg.buf(st.raw)),
+            Arg::Buf(st.dg32.buf(st.centred32)),
             Arg::Buf(&st.tbl_hi),
             Arg::Buf(&st.tbl_lo),
             Arg::F64(scale),
             Arg::F64(lo),
             Arg::F64(hi),
-            Arg::I32(n as i32),
-            Arg::Buf(dg.buf(st.flags)),
+            Arg::F64(centre),
+            Arg::I32(demod_len as i32),
+            Arg::Buf(&st.flags),
         ])?;
-        q.launch(&st.k_disc, &[n, nb], 128)?;
+        q.launch(&st.k_disc, &[demod_len, nb], 128)?;
 
-        // 5. Y = fft_real_full(clamp(demod)); the three video products. Only
-        // the half spectrum is read, so the reflection is skipped here.
-        ducc_gpu::r2c(dg, &st.plan_h, st.plan_n.roots(), &st.sc, nb, n, st.dcl, st.ys, false)?;
-        st.k_video.args(&[
-            Arg::Buf(dg.buf(st.ys)),
-            Arg::Buf(&st.f_fvideo),
-            Arg::I32(n as i32),
-            Arg::I32(w as i32),
-            Arg::Buf(dg.buf(st.vs)),
-        ])?;
-        q.launch(&st.k_video, &[w, nb], 128)?;
+        // 7. Single-precision stack: rfft_f32 -> product rows -> batched
+        // single-precision real inverse, on the same queue.
+        ducc_gpu32::r2c_f32_vec(
+            &st.dg32,
+            &st.plan32_spass,
+            &st.plan32_vpass,
+            &st.roots32_fwd,
+            &st.sc32,
+            nb,
+            demod_len,
+            st.centred32,
+            st.prod32,
+            st.spec32,
+        )?;
+        {
+            let k = st.dg32.kernel("video_products32")?;
+            k.args(&[
+                Arg::Buf(st.dg32.buf(st.spec32)),
+                Arg::Buf(st.dg32.buf(st.f_fvideo32)),
+                Arg::I32(kh as i32),
+                Arg::I32(w as i32),
+                Arg::I32(st.channels as i32),
+                Arg::Buf(st.dg32.buf(st.prod32)),
+            ])?;
+            st.dg32.q.launch(k, &[w, nb * st.channels], 128)?;
+        }
+        ducc_gpu32::c2r_f32(
+            &st.dg32,
+            &st.plan32_inv,
+            &st.roots32_inv,
+            &st.sc32,
+            st.cch32,
+            nb * st.channels,
+            n,
+            st.prod32,
+            st.vout32,
+        )?;
 
-        // 6. The three real inverses, and the rfhpf one.
-        ducc_gpu::c2r(dg, &st.plan_h, st.plan_n.roots(), &st.sc, st.cch3, 3 * nb, n, st.vs, st.vreal)?;
-        ducc_gpu::c2r(dg, &st.plan_h, st.plan_n.roots(), &st.sc, st.cch1, nb, n, st.rs, st.rreal)?;
-
-        // 7. Cut ranges, as the CPU kernel.
+        // 8. Cut ranges, as the CPU kernel.
         let (cstart, cend) = kept_range(n, spec, true);
         let clen = cend.saturating_sub(cstart);
         let rstart = (spec.blockcut as i64 - rotdelay).clamp(0, n as i64) as usize;
@@ -645,82 +1060,59 @@ impl GpuDemodExact {
             rstop_raw.clamp(0, n as i64)
         } as usize;
         let rlen = rstop.saturating_sub(rstart);
-        let out_sizes: [usize; 5] = [
+        st.k_extract.args(&[
+            Arg::Buf(st.dg32.buf(st.vout32)),
+            Arg::Buf(st.dg32.buf(st.dc)),
+            Arg::I32(st.channels as i32),
+            Arg::I32(n as i32),
+            Arg::I32(cstart as i32),
+            Arg::I32(clen as i32),
+            Arg::Buf(st.dg.buf(st.rreal)),
+            Arg::I32(rstart as i32),
+            Arg::I32(rlen as i32),
+            Arg::Buf(st.dg.buf(st.raw)),
+            Arg::I32(demod_len as i32),
+            Arg::Buf(st.dg.buf(st.efmreal)),
+            Arg::Buf(&st.out_f[0]),
+            Arg::Buf(&st.out_f[1]),
+            Arg::Buf(&st.out_f[2]),
+            Arg::Buf(&st.out_f[3]),
+            Arg::Buf(&st.out_f[4]),
+            Arg::Buf(&st.out_f[5]),
+            Arg::Buf(&st.out_efm),
+        ])?;
+        let extract_width = clen.max(rlen);
+        if extract_width > 0 {
+            q.launch(&st.k_extract, &[extract_width, nb], 128)?;
+        }
+        // 9. Everything back through the pinned buffer; the flags read below is
+        // a blocking read on the same queue, so it also orders the downloads.
+        let out_sizes: [usize; 6] = [
+            nb * clen * 4,
             nb * clen * 4,
             nb * clen * 4,
             nb * clen * 4,
             nb * clen * 4,
             nb * rlen * 4,
         ];
-        st.k_extract.args(&[
-            Arg::Buf(dg.buf(st.vreal)),
-            Arg::Buf(dg.buf(st.rreal)),
-            Arg::Buf(dg.buf(st.raw)),
-            Arg::Buf(dg.buf(st.efmc)),
-            Arg::I32(n as i32),
-            Arg::I32(cstart as i32),
-            Arg::I32(clen as i32),
-            Arg::I32(rstart as i32),
-            Arg::I32(rlen as i32),
-            Arg::Buf(dg.buf(st.out_f[0])),
-            Arg::Buf(dg.buf(st.out_f[1])),
-            Arg::Buf(dg.buf(st.out_f[2])),
-            Arg::Buf(dg.buf(st.out_f[3])),
-            Arg::Buf(dg.buf(st.out_f[4])),
-            Arg::Buf(dg.buf(st.out_efm)),
-        ])?;
-        q.launch(&st.k_extract, &[clen.max(rlen), nb], 128)?;
-
-        // Everything back through the pinned buffer, one wait.
         let efm_bytes = nb * clen * 2;
-        let bin_bytes = nb * 4 * run * 16;
+        let bin_bytes = nb * 2 * st.audio_run * 16;
         let total: usize = out_sizes.iter().sum::<usize>() + efm_bytes + bin_bytes;
+        let mut off_ch = [0usize; 6];
         st.down.ensure(total)?;
-        let mut off = 0;
+        let mut off = 0usize;
         for (i, &sz) in out_sizes.iter().enumerate() {
-            q.download(dg.buf(st.out_f[i]), 0, &mut st.down, off, sz)?;
+            off_ch[i] = off;
+            q.download(&st.out_f[i], 0, &mut st.down, off, sz)?;
             off += sz;
         }
-        q.download(dg.buf(st.out_efm), 0, &mut st.down, off, efm_bytes)?;
-        off += efm_bytes;
-        q.download(dg.buf(st.bins), 0, &mut st.down, off, bin_bytes)?;
-        q.finish()?;
+        let off_efm = off_ch[5] + out_sizes[5];
+        let off_bins = off_efm + efm_bytes;
+        q.download(&st.out_efm, 0, &mut st.down, off_efm, efm_bytes)?;
+        q.download(&st.bins, 0, &mut st.down, off_bins, bin_bytes)?;
 
-        // `LD_GPU_DUMP=<dir> LD_GPU_DUMP_BLOCK=<n>`: one block's stages, for a
-        // stage-by-stage comparison with the CPU kernel's `LD_DUMP_PIPE`.
-        if let (Some(dir), Some(want)) = (
-            std::env::var_os("LD_GPU_DUMP"),
-            std::env::var("LD_GPU_DUMP_BLOCK").ok().and_then(|v| v.parse::<u64>().ok()),
-        ) {
-            if let Some(i) = blocks.iter().position(|b| b.0 == want) {
-                let dir = std::path::Path::new(&dir);
-                let dump = |name: &str, buf: usize, count: usize| -> Result<()> {
-                    let mut v = vec![0.0f64; count];
-                    q.read(dg.buf(buf), i * count * 8, &mut v)?;
-                    let mut bytes = Vec::with_capacity(count * 8);
-                    for x in &v {
-                        bytes.extend_from_slice(&x.to_le_bytes());
-                    }
-                    std::fs::write(dir.join(name), &bytes)?;
-                    Ok(())
-                };
-                dump("gpu_x.bin", st.xs, 2 * n)?;
-                dump("gpu_h.bin", st.hs, 2 * n)?;
-                dump("gpu_hilb.bin", st.hilb, 2 * n)?;
-                dump("gpu_demod.bin", st.raw, n)?;
-                dump("gpu_dcl.bin", st.dcl, n)?;
-                dump("gpu_ys.bin", st.ys, 2 * n)?;
-                dump("gpu_efm.bin", st.efmc, 2 * n)?;
-                dump("gpu_rfhpf.bin", st.rreal, n)?;
-                dump("gpu_vreal.bin", st.vreal, 3 * n)?;
-                dump("gpu_vs.bin", st.vs, 3 * w * 2)?;
-                crate::teeprintln!("GPUDUMP block {} -> {}", want, dir.display());
-            }
-        }
-
-        // Which blocks took a declined `atan2` operand?
         let mut flags = vec![0i32; nb];
-        dg.read(st.flags, &mut flags)?;
+        q.read(&st.flags, 0, &mut flags)?;
         let declined: Vec<usize> = flags
             .iter()
             .enumerate()
@@ -728,36 +1120,10 @@ impl GpuDemodExact {
             .map(|(i, _)| i)
             .collect();
 
-        let bytes = st.down.slice::<u8>(total);
-        let mut off = 0;
-        let mut take = |len: usize| {
-            let b = &bytes[off..off + len];
-            off += len;
-            b
-        };
-        let ch: Vec<Vec<f32>> = out_sizes
-            .iter()
-            .map(|&sz| {
-                take(sz)
-                    .chunks_exact(4)
-                    .map(|w| f32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
-                    .collect()
-            })
-            .collect();
-        let efm: Vec<i16> = take(efm_bytes)
-            .chunks_exact(2)
-            .map(|w| i16::from_ne_bytes([w[0], w[1]]))
-            .collect();
-        let bins: Vec<Complex64> = take(bin_bytes)
-            .chunks_exact(16)
-            .map(|w| {
-                Complex64::new(
-                    f64::from_ne_bytes(w[..8].try_into().unwrap()),
-                    f64::from_ne_bytes(w[8..].try_into().unwrap()),
-                )
-            })
-            .collect();
-        drop(guard);
+        let audio_run = st.audio_run;
+        let audio_half = st.audio_half;
+        let channels = st.channels;
+        let bytes: &[u8] = st.down.slice::<u8>(total);
 
         if !declined.is_empty() && std::env::var_os("LD_GPU_EXACT_FALLBACK").is_some() {
             crate::teeprintln!(
@@ -767,28 +1133,52 @@ impl GpuDemodExact {
             );
         }
 
+        // One pass over the pinned bytes per block: each channel is decoded
+        // (and its audio stage 1 computed) straight into its own Vec, in
+        // parallel across the batch.
         let mut res: Vec<BlockDecode> = (0..nb)
+            .into_par_iter()
             .map(|b| {
-                let cl = |i: usize| ch[i][b * clen..(b + 1) * clen].to_vec();
+                let f32_ch = |i: usize, len: usize| -> Vec<f32> {
+                    let start = off_ch[i] + b * len * 4;
+                    f32_vec(&bytes[start..start + len * 4])
+                };
                 let audio = [0usize, 1].map(|a| {
-                    let base = b * 4 * run + 2 * a * run;
-                    let h = half_bins[a];
-                    audio_stage1(&bins[base..base + h], &bins[base + run..base + run + h], a, spec, true)
+                    let start = off_bins + (b * 2 + a) * audio_run * 16;
+                    let need = audio_half[a] + 1;
+                    let raw = &bytes[start..start + need * 16];
+                    let owned;
+                    let bins: &[Complex64] = match c64_view(raw, need) {
+                        Some(v) => v,
+                        None => {
+                            owned = parse_c64s(raw);
+                            &owned[..]
+                        }
+                    };
+                    audio_stage1_half(bins, a, spec, true)
                 });
-                BlockDecode {
+                let e0 = off_efm + b * clen * 2;
+                let out = BlockDecode {
                     video: VideoChannels {
-                        demod: cl(0),
-                        demod_05: cl(1),
-                        demod_burst: cl(2),
-                        demod_pilot: Vec::new(),
-                        demod_raw: cl(3),
+                        demod: f32_ch(0, clen),
+                        demod_05: f32_ch(1, clen),
+                        demod_burst: f32_ch(2, clen),
+                        demod_pilot: if channels > 3 {
+                            f32_ch(3, clen)
+                        } else {
+                            Vec::new()
+                        },
+                        demod_raw: f32_ch(4, clen),
                         audio,
-                        efm: efm[b * clen..(b + 1) * clen].to_vec(),
+                        efm: i16_vec(&bytes[e0..e0 + clen * 2]),
+                        demod_image: Vec::new(),
                     },
-                    rfhpf: ch[4][b * rlen..(b + 1) * rlen].to_vec(),
-                }
+                    rfhpf: f32_ch(5, rlen),
+                };
+                out
             })
             .collect();
+
         // A declined operand is not approximated: rerun that block on the CPU
         // kernel, which is the reference itself.
         for &i in &declined {
@@ -800,10 +1190,12 @@ impl GpuDemodExact {
                 mtf_pow,
                 rotdelay,
                 blocks[i].0,
+                &super::demodblock::DemodExtras::default(),
             );
         }
         Ok(res)
     }
+
 }
 
 #[cfg(test)]
@@ -813,14 +1205,6 @@ mod tests {
 
     /// The device's discriminator must reproduce the CPU's `atan2` bits.
     ///
-    /// This is the one stage the transform gates cannot see, and it has already
-    /// cost bytes: reading UCRT's split table in the order its *names* suggest
-    /// (`t_lo <- LO`, `t_hi <- HI`) regroups the pair's final `lo + hi` and
-    /// moves 1 ulp on ~25% of samples -- enough that `LD_GPU_CHECK` reported
-    /// 1-ulp deltas on `demod`/`raw` and a full sideA disc came out 3 bytes off.
-    /// So the kernel is pinned against the scalar port here, on the same
-    /// conjugate-product input shape the demodulator produces.
-    ///
     /// `LD_GPU_PROBE=1` runs it (there is no GPU on CI).
     #[test]
     #[ignore]
@@ -828,18 +1212,16 @@ mod tests {
         if std::env::var_os("LD_GPU_PROBE").is_none() {
             return;
         }
-        let n = 32768usize;
+        let n = 16384usize;
         let gpu = Gpu::get().expect("OpenCL device");
         let mut dg = DuccGpu::new(&gpu).expect("harness");
         let ks = gpu
-            .kernels(SOURCE, &format!("-DN={n}"), &["discriminate"])
+            .kernels(SOURCE, "", &["discriminate80"])
             .expect("discriminate kernel");
         let k = &ks[0];
+        let mut dg32 = DuccGpu32::new(&gpu).expect("f32 harness");
+        let centred = dg32.alloc(n * 4).expect("centred");
 
-        // A row shaped like `ifft(H)`: bins whose magnitudes span the capture's
-        // range, with consecutive samples sometimes decades apart (the ratio
-        // `z` then covers both of UCRT's branches, and the exponent-gap
-        // early-outs). Deterministic, so a failure is reproducible.
         let mut s = 0x0ddc_0ffe_e123_4567u64;
         let mut next = || {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -847,50 +1229,50 @@ mod tests {
         };
         let mut row: Vec<Complex64> = Vec::with_capacity(n);
         for i in 0..n {
-            // Every fourth sample sits ~2^40 below its neighbours.
             let mag = if i % 4 == 3 { 1e-7 } else { 1e-2 } * (0.5 + next());
             let phase = next() * std::f64::consts::TAU;
             row.push(Complex64::new(mag * phase.cos(), mag * phase.sin()));
         }
 
         let hilb = dg.alloc(n * 16).expect("hilb");
+        let hilb_bad = dg.alloc(n * 16).expect("hilb_bad");
         let raw = dg.alloc(n * 8).expect("raw");
-        let dcl = dg.alloc(n * 8).expect("dcl");
-        let flags = dg.alloc(4).expect("flags");
+        let flags = gpu.buffer(4).expect("flags");
         let tbl_hi = gpu.buffer(std::mem::size_of_val(&ATAN_TBL_HI)).expect("tbl_hi");
         let tbl_lo = gpu.buffer(std::mem::size_of_val(&ATAN_TBL_LO)).expect("tbl_lo");
         let q = &dg.q;
         q.write(&tbl_hi, 0, &ATAN_TBL_HI[..]).expect("write tbl_hi");
         q.write(&tbl_lo, 0, &ATAN_TBL_LO[..]).expect("write tbl_lo");
-        dg.write(flags, &[0i32]).expect("write flags");
+        q.write(&flags, 0, &[0i32]).expect("write flags");
         dg.write(hilb, &row[..]).expect("write hilb");
 
-        let scale = 40_000_000.0 / std::f64::consts::TAU;
-        let (lo, hi) = (1_500_000.0, 40_000_000.0 * 0.75);
+        let scale = 20_000_000.0 / std::f64::consts::TAU;
+        let (lo, hi) = (1_500_000.0, 20_000_000.0 * 0.75);
+        let centre = 8_000_000.0;
         k.args(&[
             Arg::Buf(dg.buf(hilb)),
             Arg::Buf(dg.buf(raw)),
-            Arg::Buf(dg.buf(dcl)),
+            Arg::Buf(dg32.buf(centred)),
             Arg::Buf(&tbl_hi),
             Arg::Buf(&tbl_lo),
             Arg::F64(scale),
             Arg::F64(lo),
             Arg::F64(hi),
+            Arg::F64(centre),
             Arg::I32(n as i32),
-            Arg::Buf(dg.buf(flags)),
+            Arg::Buf(&flags),
         ])
         .expect("args");
         q.launch(k, &[n, 1], 128).expect("launch");
         let mut got = vec![0.0f64; n];
         dg.read(raw, &mut got).expect("read raw");
-        let mut got_dcl = vec![0.0f64; n];
-        dg.read(dcl, &mut got_dcl).expect("read dcl");
+        let mut got_f = vec![0.0f32; n];
+        q.read(dg32.buf(centred), 0, &mut got_f).expect("read centred");
         let mut fl = [0i32; 1];
-        dg.read(flags, &mut fl[..]).expect("read flags");
+        q.read(&flags, 0, &mut fl[..]).expect("read flags");
         q.finish().expect("finish");
         assert_eq!(fl[0], 0, "the operand set left the port's covered class");
 
-        // The CPU's discriminator, op for op (`unwrap_hilbert_into`).
         let mut bad = 0usize;
         let mut first_bad = None;
         for i in 1..n {
@@ -899,17 +1281,54 @@ mod tests {
             let pre = a * c - b * d;
             let pim = a * d + b * c;
             let r = ucrt_atan2::atan2(pim, pre).expect("declined on the CPU");
-            let want = if r < 0.0 {
+            let v = if r < 0.0 {
                 (r + std::f64::consts::TAU) * scale
             } else {
                 r * scale
             };
-            if got[i].to_bits() != want.to_bits() || got_dcl[i].to_bits() != want.clamp(lo, hi).to_bits() {
+            let want = v;
+            let want_f = (v.clamp(lo, hi) - centre) as f32;
+            if got[i].to_bits() != want.to_bits() || got_f[i].to_bits() != want_f.to_bits() {
                 bad += 1;
                 first_bad.get_or_insert(i);
             }
         }
         assert_eq!(got[0].to_bits(), 0.0f64.to_bits(), "demod[0] must stay 0");
-        assert_eq!(bad, 0, "device discriminator differs at {bad} of {n} samples (first {first_bad:?})");
+        assert_eq!(
+            got_f[0].to_bits(),
+            ((0.0f64.clamp(lo, hi) - centre) as f32).to_bits(),
+            "centred[0] must be (0 - centre) as f32"
+        );
+        assert_eq!(
+            bad, 0,
+            "device discriminator differs at {bad} of {n} samples (first {first_bad:?})"
+        );
+
+        // A NaN operand is outside the UCRT port's covered class: the kernel
+        // must set the block's declined flag so `batch` reruns it on the CPU.
+        let mut bad_row = row.clone();
+        bad_row[1] = Complex64::new(f64::NAN, 0.0);
+        q.write(&flags, 0, &[0i32]).expect("reset flags");
+        dg.write(hilb_bad, &bad_row[..]).expect("write hilb_bad");
+        k.args(&[
+            Arg::Buf(dg.buf(hilb_bad)),
+            Arg::Buf(dg.buf(raw)),
+            Arg::Buf(dg32.buf(centred)),
+            Arg::Buf(&tbl_hi),
+            Arg::Buf(&tbl_lo),
+            Arg::F64(scale),
+            Arg::F64(lo),
+            Arg::F64(hi),
+            Arg::F64(centre),
+            Arg::I32(n as i32),
+            Arg::Buf(&flags),
+        ])
+        .expect("args bad");
+        q.launch(k, &[n, 1], 128).expect("launch bad");
+        let mut fl_bad = [0i32; 1];
+        q.read(&flags, 0, &mut fl_bad[..]).expect("read flags bad");
+        q.finish().expect("finish bad");
+        assert_ne!(fl_bad[0], 0, "a declined atan2 operand must set the block flag");
+        assert!(ucrt_atan2::atan2(f64::NAN, 1.0).is_none());
     }
 }

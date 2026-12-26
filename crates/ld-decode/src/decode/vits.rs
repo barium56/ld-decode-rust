@@ -35,6 +35,20 @@ pub(crate) struct VitsOutcome {
     pub carrier_tilt_ratio: Option<f64>,
     pub burst_sideband_ratio: Option<f64>,
     pub pilot_sideband_ratio: Option<f64>,
+    /// Every rounded metric in insertion order, for `--verboseVITS`.
+    pub rounded_all: Vec<(&'static str, f64)>,
+}
+
+/// `_round_metrics` places for one metric key: 4 for a ratio, 3 for a
+/// burst level, 1 for everything else.
+fn metric_places(key: &str) -> i64 {
+    if key.contains("Ratio") {
+        4
+    } else if key.contains("Burst") {
+        3
+    } else {
+        1
+    }
 }
 
 /// `np.round(x * 10^places) / 10^places` (round half to even).
@@ -233,19 +247,28 @@ fn calcsnr(field: &Field, slice: (usize, usize), psnr: bool) -> Option<f64> {
 /// line-19 measurements.
 struct CombNtsc<'a> {
     input: CombInput<'a>,
-    cbuffer: Vec<f32>,
 }
 
 impl<'a> CombNtsc<'a> {
     fn new(input: CombInput<'a>) -> Self {
-        let data = input.dspicture;
-        let mut cbuffer = vec![0.0f32; data.len()];
-        // cbuffer[i] = (data[i-2] + data[i+2]) / 2 - data[i]
-        for i in 2..data.len().saturating_sub(2) {
-            cbuffer[i] =
+        Self { input }
+    }
+
+    /// Build the combed buffer only for the line-19 output slice.
+    fn comb_slice(&self, slice: (usize, usize)) -> Vec<f32> {
+        let data = self.input.dspicture;
+        let mut cbuffer = vec![0.0f32; slice.1.saturating_sub(slice.0)];
+        if slice.1 <= slice.0 || slice.0 >= data.len() {
+            return cbuffer;
+        }
+        let end = slice.1.min(data.len());
+        let lo = slice.0.max(2);
+        let hi = end.min(data.len().saturating_sub(2));
+        for i in lo..hi {
+            cbuffer[i - slice.0] =
                 (f32::from(data[i - 2]) + f32::from(data[i + 2])) / 2.0 - f32::from(data[i]);
         }
-        Self { input, cbuffer }
+        cbuffer
     }
 
     /// Whether line `line` has positive colour-burst phase (based on the field
@@ -327,7 +350,7 @@ impl<'a> CombNtsc<'a> {
             return (None, None, None);
         }
 
-        let mut cbuffer = self.cbuffer[l19_slice.0..l19_slice.1].to_vec();
+        let mut cbuffer = self.comb_slice(l19_slice);
 
         if let Some(cp) = comb_field2 {
             if l19_slice.1 > cp.input.dspicture.len()
@@ -335,8 +358,8 @@ impl<'a> CombNtsc<'a> {
             {
                 return (None, None, None);
             }
-            let cb2 = &cp.cbuffer[l19_slice.0..l19_slice.1];
-            for (a, &b) in cbuffer.iter_mut().zip(cb2) {
+            let cb2 = cp.comb_slice(l19_slice);
+            for (a, &b) in cbuffer.iter_mut().zip(cb2.iter()) {
                 *a = (*a - b) / 2.0;
             }
         }
@@ -630,6 +653,18 @@ pub(crate) fn compute_vits_metrics(
             .filter(|v| v.is_finite())
     };
 
+    let rounded_all: Vec<(&'static str, f64)> = if spec.verbose_vits {
+        metrics
+            .iter()
+            .filter_map(|&(k, v)| {
+                let r = roundfloat(v, metric_places(k));
+                r.is_finite().then_some((k, r))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     VitsOutcome {
         w_snr: get("wSNR"),
         b_psnr: get("bPSNR"),
@@ -652,10 +687,88 @@ pub(crate) fn compute_vits_metrics(
         carrier_tilt_ratio: get4("carrierTiltRatio"),
         burst_sideband_ratio: get4("burstSidebandRatio"),
         pilot_sideband_ratio: get4("pilotSidebandRatio"),
+        rounded_all,
     }
 }
 
 
+
+/// Fill only the previous-field-dependent NTSC metrics into a base result
+/// computed with `fp = None`. All other fields are identical and already
+/// rounded, so the expensive fp-independent metric work is not repeated.
+pub(crate) fn compute_vits_metrics_fp(
+    field: &Field,
+    fp: Option<&crate::decode::field::PrevField>,
+    mut base: VitsOutcome,
+) -> VitsOutcome {
+    if field.spec.sys.pal || field.is_first_field() {
+        return base;
+    }
+    let Some(fp) = fp else {
+        return base;
+    };
+    let l19_slice = field.lineslice_tbc(19, Some(0.0), Some(40.0));
+    let l19_slice_i70 = field.lineslice_tbc(19, Some(14.0), Some(18.0));
+    let comb = CombNtsc::new(CombInput {
+        dspicture: &field.dspicture,
+        field_phase_id: field.field_phase_id,
+        out_scale: field.out_scale,
+        output_zero: field.spec.sys_output_zero,
+        vsync_ire: field.levels.vsync_ire,
+    });
+    let fp_comb = CombNtsc::new(CombInput {
+        dspicture: &fp.dspicture,
+        field_phase_id: fp.field_phase_id,
+        out_scale: fp.out_scale,
+        output_zero: field.spec.sys_output_zero,
+        vsync_ire: field.levels.vsync_ire,
+    });
+    let (level3d, _phase3d, snr3d) =
+        comb.calc_line19_info(l19_slice, l19_slice_i70, Some(&fp_comb));
+    base.ntsc_line19_burst70_ire = level3d
+        .map(|v| roundfloat(v, 3))
+        .filter(|v| v.is_finite());
+    base.ntsc_line19_color_3d_raw_snr = snr3d
+        .map(|v| f64::from(roundfloat_f32(v, 1)))
+        .filter(|v| v.is_finite());
+    base.ntsc_line19_burst0_ire = None;
+    if level3d.is_some() {
+        let sl_cburst = field.lineslice_tbc(19, Some(5.5), Some(2.4));
+        if sl_cburst.1 <= field.dspicture.len() && sl_cburst.1 <= fp.dspicture.len() {
+            let diff: Vec<f64> = field.dspicture[sl_cburst.0..sl_cburst.1]
+                .iter()
+                .zip(&fp.dspicture[sl_cburst.0..sl_cburst.1])
+                .map(|(&a, &b)| (f64::from(a) - f64::from(b)) / 2.0)
+                .collect();
+            let m = mean(&diff);
+            let sq: Vec<f64> = diff
+                .iter()
+                .map(|&v| {
+                    let d = v - m;
+                    d * d
+                })
+                .collect();
+            let rms = (pairwise_sum_f64(&sq) / diff.len() as f64).sqrt();
+            let v = std::f64::consts::SQRT_2 * rms / field.out_scale;
+            base.ntsc_line19_burst0_ire = Some(roundfloat(v, 3)).filter(|v| v.is_finite());
+        }
+    }
+    if field.spec.verbose_vits {
+        let mut put = |key: &'static str, val: Option<f64>| {
+            if let Some(v) = val {
+                if let Some(slot) = base.rounded_all.iter_mut().find(|(k, _)| *k == key) {
+                    slot.1 = v;
+                } else {
+                    base.rounded_all.push((key, v));
+                }
+            }
+        };
+        put("ntscLine19Burst70IRE", base.ntsc_line19_burst70_ire);
+        put("ntscLine19Color3DRawSNR", base.ntsc_line19_color_3d_raw_snr);
+        put("ntscLine19Burst0IRE", base.ntsc_line19_burst0_ire);
+    }
+    base
+}
 
 /// `values[start - shift .. stop - shift]` as owned data (Python slice with a
 /// shifted start/stop); None when the range is invalid.

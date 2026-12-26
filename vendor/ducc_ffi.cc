@@ -118,6 +118,30 @@ void FN(ifft)(int n, const double *in, double *out) {
   catch (...) { duccq_fail("unknown", "ifft"); }
 }
 
+// Forward complex FFT in SINGLE precision (complex64 in/out), no
+// normalization. Matches `scipy.fft.fft(complex64)`'s c2c<float> path.
+void FN(fft_f32)(int n, const float *in, float *out) {
+  try {
+    shape_t axes{ 0 };
+    cfmav<complex<float>> cin((complex<float>*)in, shape_t{(size_t)n});
+    vfmav<complex<float>> cout((complex<float>*)out, shape_t{(size_t)n});
+    c2c(cin, cout, axes, FORWARD, 1.0f, 1);
+  } catch (const std::exception &e) { duccq_fail(e.what(), "fft_f32"); }
+  catch (...) { duccq_fail("unknown", "fft_f32"); }
+}
+
+// Inverse complex FFT in SINGLE precision (complex64 in/out), fct=1/n.
+// Matches `scipy.fft.ifft(complex64)`'s c2c<float> path.
+void FN(ifft_f32)(int n, const float *in, float *out) {
+  try {
+    shape_t axes{ 0 };
+    cfmav<complex<float>> cin((complex<float>*)in, shape_t{(size_t)n});
+    vfmav<complex<float>> cout((complex<float>*)out, shape_t{(size_t)n});
+    c2c(cin, cout, axes, BACKWARD, 1.0f/float(n), 1);
+  } catch (const std::exception &e) { duccq_fail(e.what(), "ifft_f32"); }
+  catch (...) { duccq_fail("unknown", "ifft_f32"); }
+}
+
 // Forward real FFT -> half spectrum (n/2+1 complex). out size = 2*(n/2+1).
 void FN(rfft)(int n, const double *in, double *out) {
   try {

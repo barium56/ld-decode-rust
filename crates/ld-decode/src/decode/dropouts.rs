@@ -14,7 +14,7 @@ fn inrange(a: f64, mi: f64, ma: f64) -> bool {
 /// numba's arraymath): mean accumulated in f32 (serial), then a float64
 /// accumulator over f32 squared deviations. Any other accumulation differs in
 /// the last ulp and can flip dropout boundary samples.
-fn std_f32(values: &[f32]) -> f64 {
+pub(crate) fn std_f32_slice(values: &[f32]) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
@@ -28,6 +28,10 @@ fn std_f32(values: &[f32]) -> f64 {
     (ssd / values.len() as f64).sqrt()
 }
 
+fn std_f32(values: &[f32]) -> f64 {
+    std_f32_slice(values)
+}
+
 /// Port of `dropout_detect_demod`: a per-sample error map over the demodulated
 /// window (8.0 `dropout_flags`).
 fn dropout_detect_demod(field: &Field) -> Vec<bool> {
@@ -36,7 +40,9 @@ fn dropout_detect_demod(field: &Field) -> Vec<bool> {
     let spec = &field.spec;
     let rfhpf = &field.data.rfhpf;
     let n = rfhpf.len();
-    let rfstd = std_f32(rfhpf);
+    let rfstd = field
+        .dropout_rf_std
+        .unwrap_or_else(|| std_f32(rfhpf));
     let rf_lo = (-rfstd * 3.0) as f32;
     let rf_hi = (rfstd * 3.0) as f32;
     let rot_delay = spec.delays.video_rot.max(0) as usize;
@@ -80,33 +86,125 @@ fn dropout_detect_demod(field: &Field) -> Vec<bool> {
     let hi = keep_end.max(lo as i64).min(n as i64) as usize;
 
     let mut iserr = vec![false; n];
-    let mut ri = 0usize;
-    for i in lo..hi {
-        let d = f64::from(demod[i]);
-        let d5 = f64::from(demod_05[i]);
-        let mut err = d < normal_min || d > normal_max
-            || d5 < normal_min_05 || d5 > normal_max_05;
-        let ds = if !pilot.is_empty() { d - f64::from(pilot[i]) } else { d };
-        let in_sync = {
-            while ri < ranges.len() && ranges[ri].1 <= i as i64 {
+    // Each sample's test only needs the sync range active at that sample, so
+    // split the range into chunks and seed each chunk's cursor by advancing to
+    // the first range whose end is past the chunk start (identical to the
+    // serial cursor state at that position).
+    let rf_lo64 = f64::from(rf_lo);
+    let rf_hi64 = f64::from(rf_hi);
+    iserr[lo..hi]
+        .par_chunks_mut(1 << 15)
+        .enumerate()
+        .for_each(|(ci, chunk)| {
+            let base = lo + ci * (1 << 15);
+            let mut ri = 0usize;
+            while ri < ranges.len() && ranges[ri].1 <= base as i64 {
                 ri += 1;
             }
-            ri < ranges.len() && ranges[ri].0 <= i as i64 && (i as i64) < ranges[ri].1
-        };
-        if err && in_sync
-            && sync_min <= ds && ds <= normal_max
-            && sync_min_05 <= d5 && d5 <= normal_max_05
-        {
-            err = false;
-        }
-        let rf_err = if i >= rot_delay {
-            let x = f64::from(rfhpf[i - rot_delay]);
-            x < f64::from(rf_lo) || x > f64::from(rf_hi)
-        } else {
-            false
-        };
-        iserr[i] = err || rf_err || f64::from(demod_raw[i]) > absurd_hz;
-    }
+            let eval = |i: usize, ri: &mut usize| -> bool {
+                let ii = i as i64;
+                let d = f64::from(demod[i]);
+                let d5 = f64::from(demod_05[i]);
+                let mut err = d < normal_min
+                    || d > normal_max
+                    || d5 < normal_min_05
+                    || d5 > normal_max_05;
+                if err {
+                    let ds = if !pilot.is_empty() {
+                        d - f64::from(pilot[i])
+                    } else {
+                        d
+                    };
+                    while *ri < ranges.len() && ranges[*ri].1 <= ii {
+                        *ri += 1;
+                    }
+                    let in_sync = *ri < ranges.len()
+                        && ranges[*ri].0 <= ii
+                        && ii < ranges[*ri].1;
+                    if in_sync
+                        && sync_min <= ds
+                        && ds <= normal_max
+                        && sync_min_05 <= d5
+                        && d5 <= normal_max_05
+                    {
+                        err = false;
+                    }
+                }
+                let rf_err = if i >= rot_delay {
+                    let x = f64::from(rfhpf[i - rot_delay]);
+                    x < rf_lo64 || x > rf_hi64
+                } else {
+                    false
+                };
+                err || rf_err || f64::from(demod_raw[i]) > absurd_hz
+            };
+            let mut off = 0usize;
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            while off + 8 <= chunk.len() {
+                use std::arch::x86_64::*;
+                let block = base + off;
+                if block < rot_delay {
+                    for j in 0..8 {
+                        chunk[off + j] = eval(block + j, &mut ri);
+                    }
+                    off += 8;
+                    continue;
+                }
+                #[inline(always)]
+                unsafe fn range_mask8(p: *const f32, lo: f64, hi: f64) -> u8 {
+                    let v = _mm256_loadu_ps(p);
+                    let lo_v = _mm256_set1_pd(lo);
+                    let hi_v = _mm256_set1_pd(hi);
+                    let fl = _mm256_cvtps_pd(_mm256_castps256_ps128(v));
+                    let fh = _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1));
+                    let ml = _mm256_or_pd(
+                        _mm256_cmp_pd(fl, lo_v, _CMP_LT_OQ),
+                        _mm256_cmp_pd(fl, hi_v, _CMP_GT_OQ),
+                    );
+                    let mh = _mm256_or_pd(
+                        _mm256_cmp_pd(fh, lo_v, _CMP_LT_OQ),
+                        _mm256_cmp_pd(fh, hi_v, _CMP_GT_OQ),
+                    );
+                    ((_mm256_movemask_pd(ml) as u32 & 0xF)
+                        | ((_mm256_movemask_pd(mh) as u32 & 0xF) << 4)) as u8
+                }
+                unsafe {
+                    let base_mask = range_mask8(demod.as_ptr().add(block), normal_min, normal_max)
+                        | range_mask8(
+                            demod_05.as_ptr().add(block),
+                            normal_min_05,
+                            normal_max_05,
+                        );
+                    let hard_mask = range_mask8(
+                        rfhpf.as_ptr().add(block - rot_delay),
+                        rf_lo64,
+                        rf_hi64,
+                    ) | range_mask8(
+                        demod_raw.as_ptr().add(block),
+                        f64::NEG_INFINITY,
+                        absurd_hz,
+                    );
+                    if base_mask == 0 {
+                        if hard_mask == 0 {
+                            std::ptr::write_bytes(chunk.as_mut_ptr().add(off), 0, 8);
+                        } else {
+                            for j in 0..8 {
+                                chunk[off + j] = (hard_mask >> j) & 1 != 0;
+                            }
+                        }
+                    } else {
+                        for j in 0..8 {
+                            chunk[off + j] = eval(block + j, &mut ri);
+                        }
+                    }
+                }
+                off += 8;
+            }
+            while off < chunk.len() {
+                chunk[off] = eval(base + off, &mut ri);
+                off += 1;
+            }
+        });
     if sub {
         eprintln!("SUBTIME2 total={:.3} ms", s0.elapsed().as_nanos() as f64 / 1e6);
     }

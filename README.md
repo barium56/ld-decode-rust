@@ -2,9 +2,11 @@
 
 A from-scratch Rust port of the [ld-decode](https://github.com/happycube/ld-decode)
 Laserdisc RF decoder, tracking the **8.0.0** Python reference. The port targets
-byte-identical `.tbc`, `.pcm`, `.efm`, `.cvbs`, `_audio_0.wav` and `.prefm`
-files and logically identical SQLite sidecars (`.tbc.db`, `.meta`,
-`.dropouts.meta`, `.efm.meta`: same tables and rows; page layout differs).
+byte-identical `.tbc`, `.pcm`, `.efm`, `.cvbs`, `_audio_0.wav`, `.prefm` and
+SQLite files (`.tbc.db`, `.meta`, `.dropouts.meta`, `.efm.meta`) against the
+Windows Python 8.0 reference (linked SQLite 3.49.1; `.tbc.db` on runs with no
+`speculation_log` rows — speculation runs differ in those rows and in the
+header change counter).
 
 Every numeric path reproduces what the reference's bundled library versions
 compute — scipy 1.18.1 / numpy 2.5.3 / numba 0.68 arithmetic, not merely
@@ -36,15 +38,19 @@ bug.
   `--deemp_low`/`--deemp_high`, `--no_chroma_dg`, `--calibration_frames`,
   `--cvbs-encoding`, `--cvbs-legacy-origin`, `--NTSCJ`, `--noEFM`,
   `--disable_analog_audio` and `--tbc`.
+- **GPU demodulation** (`--gpu`): the 8.0 demodulator runs on an OpenCL device
+  with the reference arithmetic (ducc plans, numpy complex multiply, UCRT
+  `atan2`), so the result is byte-identical to the CPU kernel. Verified on NTSC
+  and PAL captures.
 
-### Not ported yet
-
-- **GPU demodulation** (`--gpu`, `--gpu-fast`): the 8.0 demodulator kernel and
-  filter bank changed, so the flags currently return a clear error.
-- AC3 audio (`--AC3`), RF echo cancellation (`--rf_echo`, `--rf_echo_cancel`),
-  `--RF_TBC`, `--write-test-ldf`, PAL V4300D clock-spur filtering,
-  `--vits_white_level`, `--verboseVITS`, and `--mtf_servo_reference staircase`.
-  These are parsed and refused with a clear message when enabled.
+- Implements the 8.0 flag features: AC3-RF symbol output
+  (`--AC3`), RF echo cancellation (`--rf_echo_cancel` auto, `--rf_echo`
+  manual taps), `--RF_TBC` (`.tbc.ldf`), `--write-test-ldf`, PAL V4300D
+  clock-spur filtering, NTSC analog audio carrier cancellation, PAL audio
+  image cancellation, the VITS white-level servo (`--vits_white_level`),
+  verbose VITS metrics (`--verboseVITS`), and `--mtf_servo_reference
+  staircase`. Each is verified byte-identical to the reference in TBC and CVBS
+  modes.
 
 ## Quick start
 
@@ -58,6 +64,8 @@ Prerequisites:
   - **Linux**: `clang++` (or `g++`) and the C++ standard library headers.
 - `ffmpeg` on `PATH` for `.flac`/`.ldf` inputs; `.ldf` falls back to the
   in-process claxon decoder with `LD_NO_FFMPEG=1`.
+- An OpenCL runtime and device for `--gpu` (the decoder discovers the device
+  and loads the driver at start-up).
 
 ```bash
 cargo build --release
@@ -99,7 +107,7 @@ pixels to stdout with no sidecars.
 | `-m`, `--MTF <f>` | `1.0` | MTF compensation multiplier. |
 | `--MTF_offset <f>` | `0` | MTF compensation offset. |
 | `--no_mtf_servo` | off | Disable the 2T MTF servo. |
-| `--mtf_servo_reference <ref>` | default | `staircase` or `2t`; `staircase` is not ported. |
+| `--mtf_servo_reference <ref>` | default | `staircase` (PAL) or `2t`; `staircase` uses the PAL staircase-linearity servo. |
 | `--calibration_frames <n>` | `0` | Extra look-ahead frames for the calibration pass. |
 | `--no_auto_chroma` | off | Disable the inverse-MTF chroma correction and its burst servo. |
 | `--no_chroma_dg` | off | Disable the chroma differential-gain/phase servo. |
@@ -130,19 +138,26 @@ pixels to stdout with no sidecars.
 | `--video_lpf <FREQ>` | default | Video low-pass frequency (converted to Hz). |
 | `--video_lpf_order <n>` | `-1` | Video low-pass order (`>= 1`; `-1` keeps default). |
 | `--audio_filterwidth <FREQ>` | default | Analog audio filter width (converted to Hz). |
-| `--tolerant-speculation` | off | With `-t > 1`, opt in to 8.0's tolerant speculative field handling (dead-band tracking trims on in-flight fields and inline window-mismatch rejects). Without it, fields decode with current parameters. |
-| `--exact-speculation` | off | With `-t > 1`, require exact parameter matches on speculative fields (the default; overrides `--tolerant-speculation`). |
+| `--exact-speculation` | off | Accepted, no-op: Rust always uses exact parameter matches on speculative fields with `-t > 1`. Kept for compatibility with the reference. |
 | `--demod-threads-only` | off | With `-t > 1`, keep block demodulation on threads and disable speculative field jobs. |
+| `--AC3` | off | NTSC only: demodulate AC3-RF symbols and write `<out>.ac3sym`; `-p --AC3` exits with an error. |
+| `--RF_TBC` | off | Write `<out>.tbc.ldf` (Ogg FLAC of the TBC'd RF) in both CVBS and TBC modes. |
+| `--write-test-ldf <file>` | off | Write the decoded input sample slice to a 40 MHz `.ldf` test capture. |
+| `--rf_echo_cancel` | off | Auto-detect and cancel RF echo (serial demodulation); `--rf_echo <taps>` takes manual `delay:amp,...` taps and overrides auto. |
+| `--V4300D_coherent_subtract`, `--V4300D_notch_filter`, `-V` | off | PAL: coherent LD-V4300D HF clock-spur filter (both flags enable the same filter). |
+| `--audio_carrier_cancel` | off | NTSC: cancel the analog audio carriers' beat from the demodulated video. |
+| `--pal_audio_image_cancel` | off | PAL: cancel the analog audio carriers' image beat from the written picture. |
+| `--vits_white_level` | off | VITS white-bar luma-level servo (`luma_level_gain`). |
+| `--verboseVITS` | off | Record the full VITS metric set in `.tbc.db`. |
 | `--V4300D_no_defer`, `--use_profiler` | off | Accepted; process/profiling options with no output effect. |
-| `--gpu`, `--gpu-fast`, `--gpu-precision <p>` | off | Not ported in 8.0; returns an error. |
+| `--gpu` | off | Run the 8.0 demodulator on an OpenCL device with the reference arithmetic; byte-identical to the CPU kernel. |
 | `--format <fmt>` | inferred | Input sample format override (required for stdin). |
 
-Unsupported 8.0 flags (`--AC3`, `--rf_echo_cancel`, `--rf_echo`, `--RF_TBC`,
-`--write-test-ldf`, `--V4300D_coherent_subtract`, `--V4300D_notch_filter`/`-V`,
-`--audio_carrier_cancel`, `--vits_white_level`, `--verboseVITS`) exit
-with a clear message. `-p` with `-n`/`-j` prints `ERROR: Can only be PAL or
-NTSC` and exits with status 1. `-p --AC3` prints `ERROR: AC3 audio decoding is
-only supported for NTSC` and exits with status 1.
+All 8.0 flags above are accepted. `-p` with `-n`/`-j` prints `ERROR: Can only
+be PAL or NTSC` and exits with status 1. `-p --AC3` prints `ERROR: AC3 audio
+decoding is only supported for NTSC` and exits with status 1.
+`--write-test-ldf` refuses an output path equal to the input path with
+status 1, like the reference.
 
 ## Input formats
 
@@ -170,12 +185,14 @@ CVBS mode (default):
 | File | Contents |
 | --- | --- |
 | `<out>.cvbs` | 4fsc composite frames: `CVBS_U16_4FSC` (`uint16`, 10-bit value << 6) for NTSC, `CVBS_U10_4FSC` (`int16`, 10-bit with headroom) for PAL. |
-| `<out>.meta` | CVBS SQLite core metadata (`user_version = 11`, `cvbs_file` + `audio_channel_pair`): row-identical to 8.0, page layout differs. |
+| `<out>.meta` | CVBS SQLite core metadata (`user_version = 11`, `cvbs_file` + `audio_channel_pair`): byte-identical to the Windows 8.0 reference. |
 | `<out>_audio_0.wav` | 48 kHz 24-bit stereo PCM, trimmed/zero-padded to the normative per-frame sample count (omitted when audio is disabled). |
 | `<out>.efm` | Frame-indexed confidence-packed EFM bytes (omitted with `--noEFM`). |
 | `<out>.efm.meta` | EFM extension index (`user_version = 1`), when `.efm` is written. |
 | `<out>.dropouts.meta` | Dropout runs (`user_version = 5`), when dropouts exist. |
 | `<out>.prefm` | Raw pre-TBC EFM waveform (`int16`), only with `--preEFM`. |
+| `<out>.tbc.ldf` | TBC'd RF as Ogg FLAC (40 kHz mono `int16`), only with `--RF_TBC`. |
+| `<out>.ac3sym` | AC3-RF symbols, only with `--AC3`. |
 | `<out>.log` | Console log mirror. |
 
 TBC mode (`--tbc`):
@@ -186,7 +203,9 @@ TBC mode (`--tbc`):
 | `<out>.pcm` | Analog audio, 4 channels of signed 16-bit (omitted when audio is disabled, rate is 0, or streaming to stdout). |
 | `<out>.efm` | EFM T-values (or confidence-packed bytes with `--efm_conf on`). |
 | `<out>.prefm` | Raw pre-TBC EFM waveform (`int16`), only with `--preEFM`. |
-| `<out>.tbc.db` | SQLite field/capture metadata: row-identical to 8.0, page layout differs. |
+| `<out>.tbc.ldf` | TBC'd RF as Ogg FLAC (40 kHz mono `int16`), only with `--RF_TBC`. |
+| `<out>.ac3sym` | AC3-RF symbols, only with `--AC3`. |
+| `<out>.tbc.db` | SQLite field/capture metadata: byte-identical to the Windows 8.0 reference on runs with no `speculation_log` rows. |
 | `<out>.log` | Console log mirror. |
 
 8.0 does not produce `.tbc.json`.
@@ -194,9 +213,10 @@ TBC mode (`--tbc`):
 ## Verifying parity
 
 Compare `.tbc`, `.pcm`, `.efm`, `.cvbs`, `_audio_0.wav` (and `.prefm`)
-byte-for-byte with the Python 8.0 outputs for the same invocation, and compare
-`.tbc.db` / CVBS `.meta` sidecars row-by-row (for example with a table-aware
-comparator; raw SQLite files differ in page layout). Run
+byte-for-byte with the Python 8.0 outputs for the same invocation; `.tbc.db`
+and the CVBS `.meta` sidecars also compare byte-for-byte when the
+`speculation_log` rows match (use a table-aware comparator for runs with
+speculation events). Run
 both implementations with the same flags, `-s`, `-l` and `-t`; a windowed
 (`-s` non-zero) run has different calibration history from a from-zero run in
 both implementations.
@@ -266,10 +286,12 @@ crates/ld-decode/       decoder library
   ffi_ducc.rs           FFI to the vendored ducc0 (three engine builds)
   envflag.rs            cached env lookups for hot paths
   optimized/            sinc scaler, sosfiltfilt, fitpack deBoor, UCRT math ports
-  decode/               demod block, field pipeline, VITS, dropouts, EFM, audio, calibration, CVBS writer
+  decode/               demod block, field pipeline, VITS, dropouts, EFM, audio, calibration, CVBS writer,
+                        8.0 DSP stages (AC3-RF, RF echo, V4300D/audio spur cancel, PAL image cancel)
 crates/ld-decode-cli/   the `ld-decode` binary
   main.rs               argument parsing and window/refill loop
   reader.rs             input formats and seek behavior
+  ldf_out.rs            `--RF_TBC` (`.tbc.ldf`) and `--write-test-ldf` writers
   writer.rs, db.rs      `.tbc`/`.pcm`/`.efm`/`.prefm`, CVBS sidecars and `.tbc.db` writers
   async_writer.rs       background writer thread
   async_db.rs           background `.tbc.db` thread

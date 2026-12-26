@@ -78,16 +78,61 @@ impl HalfbandStage {
             return Vec::new();
         }
         let i0 = i0 as usize;
-        let mut y = Vec::with_capacity(out_len as usize);
-        for m in 0..out_len as usize {
-            let base = i0 + 2 * m;
-            let mut acc = 0.0f64;
-            for j in 0..HB_LAGS.len() {
-                acc += HB_COEFFS[j] * ext[base - HB_LAGS[j]];
-            }
-            y.push(acc);
+        let mut y = vec![0.0f64; out_len as usize];
+        unsafe {
+            halfband_filter(&ext, i0, &mut y);
         }
         y
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+unsafe fn halfband_filter(ext: &[f64], i0: usize, y: &mut [f64]) {
+    use std::arch::x86_64::*;
+    let n = y.len();
+    let mut coeffs = [_mm256_setzero_pd(); HB_LAGS.len()];
+    for j in 0..HB_LAGS.len() {
+        coeffs[j] = _mm256_set1_pd(HB_COEFFS[j]);
+    }
+    let mut m = 0usize;
+    while m + 4 <= n {
+        let base = i0 + 2 * m;
+        let mut acc = _mm256_setzero_pd();
+        for j in 0..HB_LAGS.len() {
+            let idx = base - HB_LAGS[j];
+            let x = _mm256_set_pd(
+                *ext.get_unchecked(idx + 6),
+                *ext.get_unchecked(idx + 4),
+                *ext.get_unchecked(idx + 2),
+                *ext.get_unchecked(idx),
+            );
+            acc = _mm256_add_pd(acc, _mm256_mul_pd(coeffs[j], x));
+        }
+        _mm256_storeu_pd(y.as_mut_ptr().add(m), acc);
+        m += 4;
+    }
+    while m < n {
+        let base = i0 + 2 * m;
+        let mut acc = 0.0f64;
+        for j in 0..HB_LAGS.len() {
+            acc += HB_COEFFS[j] * *ext.get_unchecked(base - HB_LAGS[j]);
+        }
+        *y.get_unchecked_mut(m) = acc;
+        m += 1;
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+#[inline(always)]
+unsafe fn halfband_filter(ext: &[f64], i0: usize, y: &mut [f64]) {
+    for (m, slot) in y.iter_mut().enumerate() {
+        let base = i0 + 2 * m;
+        let mut acc = 0.0f64;
+        for j in 0..HB_LAGS.len() {
+            acc += HB_COEFFS[j] * *ext.get_unchecked(base - HB_LAGS[j]);
+        }
+        *slot = acc;
     }
 }
 

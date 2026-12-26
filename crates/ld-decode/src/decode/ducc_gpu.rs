@@ -9,10 +9,8 @@
 //! device: the same butterflies in the same order over the same twiddles give
 //! the same bits, whatever the processor.
 //!
-//! That is what makes `--gpu` (the default GPU demodulator, `demod_gpu_exact`)
-//! byte-identical to the CPU kernel rather than merely close. It is *not* what
-//! `--gpu-fast` does: that path runs a Stockham radix-8 transform, which is a
-//! different arithmetic and rounds differently (`demod_gpu`).
+//! That is what makes `--gpu` (the GPU demodulator, `demod_gpu_exact`)
+//! byte-identical to the CPU kernel rather than merely close.
 //!
 //! Layout: one [`PlanDev`] per transform length, holding the node tree with
 //! every pass's twiddle table resident on the device. A plan handles *any*
@@ -421,7 +419,7 @@ impl DuccGpu {
         })
     }
 
-    fn kernel(&self, name: &str) -> Result<&Kernel> {
+    pub(super) fn kernel(&self, name: &str) -> Result<&Kernel> {
         match self.kernels.iter().find(|(n, _)| *n == name) {
             Some((_, k)) => Ok(k),
             None => bail!("no kernel `{name}`"),
@@ -442,6 +440,7 @@ impl DuccGpu {
         self.q.write(&self.mems[idx], 0, data)
     }
 
+    #[cfg(test)]
     pub fn read<T: Copy>(&self, idx: usize, out: &mut [T]) -> Result<()> {
         self.q.read(&self.mems[idx], 0, out)
     }
@@ -620,7 +619,7 @@ fn dev_chain(
 ) -> Result<usize> {
     let node = &nodes[slot];
     let mut cur = src;
-    let mut other = sc.h;
+    let mut other = if src == sc.h { sc.i } else { sc.h };
     for p in &node.passes {
         // `cfftp8` with `l1 == 1` works in place and does not swap; on the
         // device that is safe because each element belongs to exactly one work

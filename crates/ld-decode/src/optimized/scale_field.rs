@@ -881,18 +881,22 @@ fn counted_median(values: &[f64], counts: &[usize], total: usize) -> f64 {
 /// Port of `dsp._wow_median_mad`.
 pub(crate) fn wow_median_mad(pp: &PPoly, xq: &[f64]) -> (f64, f64) {
     let n = xq.len();
-    if pp.coeffs.len() == 2 {
+    // The contiguous-run count below is only valid for a non-decreasing xq;
+    // NaN comparisons are false, so a NaN also takes the scalar fallback.
+    if pp.coeffs.len() == 2 && xq.windows(2).all(|w| w[0] <= w[1]) {
         let mut counts = vec![0usize; pp.coeffs[1].len()];
-        let mut j = 0usize;
         let last = pp.breaks.len() - 2;
-        for &x in xq {
-            while j < last && x >= pp.breaks[j + 1] {
-                j += 1;
-            }
-            while j > 0 && x < pp.breaks[j] {
-                j -= 1;
-            }
-            counts[j] += 1;
+        // xq is monotonic, so each interval's samples are a contiguous run
+        // found by binary search instead of walking all n points.
+        let mut start = 0usize;
+        for j in 0..=last {
+            let end = if j < last {
+                xq.partition_point(|&x| x < pp.breaks[j + 1])
+            } else {
+                n
+            };
+            counts[j] = end.saturating_sub(start);
+            start = end;
         }
         let slopes = pp.coeffs[0].clone();
         let median = counted_median(&slopes, &counts, n);
@@ -941,9 +945,14 @@ pub(crate) fn scale_spline(
         one_minus_alpha = 1.0 - alpha;
     }
 
-    let mut locs = vec![0.0f64; n];
-    let mut levels = vec![0.0f64; n];
+    // Only the smoothed path reads the pre-evaluated coordinates/levels; the
+    // default path evaluates them per output sample, so skip two n-element
+    // allocations here.
+    let mut locs: Vec<f64> = Vec::new();
+    let mut levels: Vec<f64> = Vec::new();
     if smooth {
+        locs = vec![0.0f64; n];
+        levels = vec![0.0f64; n];
         piecewise_poly_eval(pp, xq, &mut locs, &mut levels);
         for c in 0..n {
             if (levels[c] - median).abs() > threshold {
@@ -960,19 +969,221 @@ pub(crate) fn scale_spline(
     }
 
     let end = (out_start + dsout.len()).min(n);
-    let mut j = 0usize;
-    if !smooth {
-        for c in 0..out_start.min(n) {
-            let _ = ppoly_at(pp, xq[c], &mut j);
+    let half_taps_m1 = (SINC_TAP_COUNT / 2) - 1;
+    let chunk = 8192usize;
+    let max_start = (buf.len() - SINC_TAP_COUNT) as i64;
+    debug_assert!(max_start >= 0 && max_start <= i32::MAX as i64);
+    let is_linear = pp.coeffs.len() == 2;
+    let last_interval = pp.breaks.len().saturating_sub(2);
+    dsout
+        .par_chunks_mut(chunk)
+        .enumerate()
+        .for_each(|(ci, out)| {
+            let base = out_start + ci * chunk;
+            if base >= end {
+                out.fill(0.0);
+                return;
+            }
+            let count = (end - base).min(out.len());
+            if count < out.len() {
+                out[count..].fill(0.0);
+            }
+            let mut j = if smooth {
+                0
+            } else {
+                let last = pp.breaks.len() - 2;
+                pp.breaks
+                    .partition_point(|&b| b <= xq[base])
+                    .saturating_sub(1)
+                    .min(last)
+            };
+            let mut jj = 0usize;
+            while jj + 4 <= count {
+                let mut starts = [0i32; 4];
+                let mut rowoffs = [0i32; 4];
+                let mut alphas = [0.0f32; 4];
+                let mut slopes = [0.0f64; 4];
+                let c0 = base + jj;
+                let mut fast = false;
+                if !smooth && is_linear && cfg!(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")) {
+                    let x0 = xq[c0];
+                    let x1 = xq[c0 + 1];
+                    let x2 = xq[c0 + 2];
+                    let x3 = xq[c0 + 3];
+                    // The SIMD prep uses one span and i32 coordinates: only
+                    // take it when the four xq values are ordered in this
+                    // span (NaN fails the ordering) and the span is correct.
+                    fast = x0 <= x1
+                        && x1 <= x2
+                        && x2 <= x3
+                        && (j == last_interval || x3 < pp.breaks[j + 1])
+                        && (j == 0 || x0 >= pp.breaks[j]);
+                }
+                let mut done = false;
+                if fast {
+                    done = unsafe {
+                        prep_linear4(
+                            pp,
+                            xq.as_ptr().add(c0),
+                            j,
+                            median,
+                            threshold,
+                            half_taps_m1 as i32,
+                            max_start as i32,
+                            &mut starts,
+                            &mut rowoffs,
+                            &mut alphas,
+                            &mut slopes,
+                        )
+                    };
+                }
+                if !done {
+                    for k in 0..4 {
+                        let c = base + jj + k;
+                        let (coord, raw_slope) = if smooth {
+                            (locs[c], levels[c])
+                        } else {
+                            let (v, d) = ppoly_at(pp, xq[c], &mut j);
+                            let level = if (d - median).abs() > threshold {
+                                median
+                            } else {
+                                d
+                            };
+                            (v, level)
+                        };
+                        let coord_int = coord as i64;
+                        let frac = coord - coord_int as f64;
+                        let phase_pos = frac * SINC_PHASE_COUNT as f64;
+                        let phase_start = (phase_pos as usize).min(SINC_PHASE_COUNT - 1);
+                        let phase_alpha = (phase_pos - phase_start as f64) as f32;
+                        let start = coord_int - half_taps_m1 as i64;
+                        starts[k] = start.max(0).min(max_start) as i32;
+                        rowoffs[k] = (phase_start * SINC_TAP_COUNT) as i32;
+                        alphas[k] = phase_alpha;
+                        slopes[k] = raw_slope;
+                    }
+                }
+                unsafe {
+                    gather_spline_4(
+                        buf,
+                        sinc_lut,
+                        &starts,
+                        &rowoffs,
+                        &alphas,
+                        &slopes,
+                        out.as_mut_ptr().add(jj),
+                    );
+                }
+                jj += 4;
+            }
+            for jj in jj..count {
+                let c = base + jj;
+                let (coord, raw_slope) = if smooth {
+                    (locs[c], levels[c])
+                } else {
+                    let (v, d) = ppoly_at(pp, xq[c], &mut j);
+                    let level = if (d - median).abs() > threshold {
+                        median
+                    } else {
+                        d
+                    };
+                    (v, level)
+                };
+                let coord_int = coord as i64;
+                let frac = coord - coord_int as f64;
+                let phase_pos = frac * SINC_PHASE_COUNT as f64;
+                let phase_start = (phase_pos as usize).min(SINC_PHASE_COUNT - 1);
+                let phase_alpha = (phase_pos - phase_start as f64) as f32;
+                let w_start = &sinc_lut
+                    [phase_start * SINC_TAP_COUNT..phase_start * SINC_TAP_COUNT + SINC_TAP_COUNT];
+                let w_end = &sinc_lut[(phase_start + 1) * SINC_TAP_COUNT
+                    ..(phase_start + 1) * SINC_TAP_COUNT + SINC_TAP_COUNT];
+                let start = coord_int - half_taps_m1 as i64;
+                let clamped = start.max(0).min(max_start) as usize;
+                let mut result = 0.0f64;
+                for t in 0..SINC_TAP_COUNT {
+                    let ws = w_start[t];
+                    // Numba compiles the reference loop with fastmath, contracting
+                    // ws + phase_alpha * (w_end - ws) into a single f32 FMA.
+                    let weight = phase_alpha.mul_add(w_end[t] - ws, ws);
+                    let product = buf[clamped + t] * weight;
+                    result += f64::from(product);
+                }
+                out[jj] = (raw_slope * result) as f32;
+            }
+        });
+}
+
+/// Port of `dsp.scale_spline_pair`: `scale_spline` of `buf` into `dsout` and
+/// of `buf - image` (formed sample by sample in f32) into `dsclean`, in one
+/// pass. The wow spline, its outlier medians, the level smoothing and every
+/// pixel's interpolation weights are shared; only the multiply-adds differ.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scale_spline_pair(
+    buf: &[f32],
+    image: &[f32],
+    dsout: &mut [f32],
+    dsclean: &mut [f32],
+    out_start: usize,
+    xq: &[f64],
+    pp: &PPoly,
+    sinc_lut: &[f32],
+    samples_per_line: f64,
+    wow_level_adjust_smoothing: f32,
+    level_adjust_threshold: f64,
+) {
+    assert_eq!(sinc_lut.len(), (SINC_PHASE_COUNT + 1) * SINC_TAP_COUNT);
+    assert_eq!(dsout.len(), dsclean.len());
+    assert!(image.len() == buf.len());
+    let n = xq.len();
+    assert!(n > 0);
+    let (median, mad) = wow_median_mad(pp, xq);
+    let threshold = if mad > 0.0 {
+        level_adjust_threshold * mad
+    } else {
+        0.001
+    };
+    let smooth = wow_level_adjust_smoothing > 0.0;
+    let mut alpha = 0.0f64;
+    let mut one_minus_alpha = 1.0f64;
+    if smooth {
+        alpha = 1.0 / (f64::from(wow_level_adjust_smoothing) * samples_per_line);
+        one_minus_alpha = 1.0 - alpha;
+    }
+    let mut locs: Vec<f64> = Vec::new();
+    let mut levels: Vec<f64> = Vec::new();
+    if smooth {
+        locs = vec![0.0f64; n];
+        levels = vec![0.0f64; n];
+        piecewise_poly_eval(pp, xq, &mut locs, &mut levels);
+        for c in 0..n {
+            if (levels[c] - median).abs() > threshold {
+                levels[c] = median;
+            }
+        }
+        let mut level_prev = 0.0f64;
+        for c in 0..n {
+            if c > 0 {
+                levels[c] = alpha * levels[c] + one_minus_alpha * level_prev;
+            }
+            level_prev = levels[c];
         }
     }
+    let end = out_start + dsout.len();
+    assert!(end <= n);
     let half_taps_m1 = (SINC_TAP_COUNT / 2) - 1;
-    for (jj, out) in dsout.iter_mut().enumerate() {
-        let c = out_start + jj;
-        if c >= end {
-            *out = 0.0;
-            continue;
-        }
+    let max_start = (buf.len() - SINC_TAP_COUNT) as i64;
+    let mut j = if smooth {
+        0
+    } else {
+        let last = pp.breaks.len() - 2;
+        pp.breaks
+            .partition_point(|&b| b <= xq[out_start])
+            .saturating_sub(1)
+            .min(last)
+    };
+    for (i, (out, clean_out)) in dsout.iter_mut().zip(dsclean.iter_mut()).enumerate() {
+        let c = out_start + i;
         let (coord, raw_slope) = if smooth {
             (locs[c], levels[c])
         } else {
@@ -989,22 +1200,222 @@ pub(crate) fn scale_spline(
         let phase_pos = frac * SINC_PHASE_COUNT as f64;
         let phase_start = (phase_pos as usize).min(SINC_PHASE_COUNT - 1);
         let phase_alpha = (phase_pos - phase_start as f64) as f32;
-        let w_start = &sinc_lut
-            [phase_start * SINC_TAP_COUNT..phase_start * SINC_TAP_COUNT + SINC_TAP_COUNT];
-        let w_end = &sinc_lut[(phase_start + 1) * SINC_TAP_COUNT
-            ..(phase_start + 1) * SINC_TAP_COUNT + SINC_TAP_COUNT];
+        let w_start =
+            &sinc_lut[phase_start * SINC_TAP_COUNT..phase_start * SINC_TAP_COUNT + SINC_TAP_COUNT];
+        let w_end = &sinc_lut
+            [(phase_start + 1) * SINC_TAP_COUNT..(phase_start + 1) * SINC_TAP_COUNT + SINC_TAP_COUNT];
         let start = coord_int - half_taps_m1 as i64;
+        let clamped = start.max(0).min(max_start) as usize;
         let mut result = 0.0f64;
-        let clamped = start.max(0).min((buf.len() - SINC_TAP_COUNT) as i64) as usize;
+        let mut clean = 0.0f64;
         for t in 0..SINC_TAP_COUNT {
             let ws = w_start[t];
-            // Numba compiles the reference loop with fastmath, contracting
-            // ws + phase_alpha * (w_end - ws) into a single f32 FMA.
             let weight = phase_alpha.mul_add(w_end[t] - ws, ws);
-            let product = buf[clamped + t] * weight;
-            result += f64::from(product);
+            let v = buf[clamped + t];
+            result += f64::from(v * weight);
+            let diff = v - image[clamped + t];
+            clean += f64::from(diff * weight);
         }
         *out = (raw_slope * result) as f32;
+        *clean_out = (raw_slope * clean) as f32;
+    }
+}
+
+/// Four output samples at once: vector f32 weight blend (exact fused FMA),
+/// vector f32 product, then the exact ascending-tap f64 accumulation per
+/// sample. Every lane executes the same operation order as the scalar loop.
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+#[inline(always)]
+unsafe fn prep_linear4(
+    pp: &PPoly,
+    xp: *const f64,
+    j: usize,
+    median: f64,
+    threshold: f64,
+    half: i32,
+    max_start: i32,
+    starts: &mut [i32; 4],
+    rowoffs: &mut [i32; 4],
+    alphas: &mut [f32; 4],
+    slopes: &mut [f64; 4],
+) -> bool {
+    for k in 0..4 {
+        let x = *xp.add(k);
+        let c0 = *pp.coeffs[0].get_unchecked(j);
+        let c1 = *pp.coeffs[1].get_unchecked(j);
+        let brk = *pp.breaks.get_unchecked(j);
+        let coord = c0.mul_add(x - brk, c1);
+        let level = if (c0 - median).abs() > threshold {
+            median
+        } else {
+            c0
+        };
+        slopes[k] = level;
+        let coord_int = coord as i64;
+        let frac = coord - coord_int as f64;
+        let phase_pos = frac * SINC_PHASE_COUNT as f64;
+        let phase_start = (phase_pos as usize).min(SINC_PHASE_COUNT - 1);
+        let start = coord_int - half as i64;
+        starts[k] = start.max(0).min(max_start as i64) as i32;
+        rowoffs[k] = (phase_start * SINC_TAP_COUNT) as i32;
+        alphas[k] = (phase_pos - phase_start as f64) as f32;
+    }
+    true
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+#[inline(always)]
+unsafe fn prep_linear4(
+    pp: &PPoly,
+    xp: *const f64,
+    j: usize,
+    median: f64,
+    threshold: f64,
+    half: i32,
+    max_start: i32,
+    starts: &mut [i32; 4],
+    rowoffs: &mut [i32; 4],
+    alphas: &mut [f32; 4],
+    slopes: &mut [f64; 4],
+) -> bool {
+    use std::arch::x86_64::*;
+    let x = _mm256_loadu_pd(xp);
+    let c0v = _mm256_set1_pd(*pp.coeffs[0].get_unchecked(j));
+    let c1v = _mm256_set1_pd(*pp.coeffs[1].get_unchecked(j));
+    let brk = _mm256_set1_pd(*pp.breaks.get_unchecked(j));
+    let coord = _mm256_fmadd_pd(c0v, _mm256_sub_pd(x, brk), c1v);
+    // `_mm256_cvttpd_epi32` saturates out-of-range values (and is undefined
+    // for NaN); the scalar path uses an i64 coordinate and clamps the start.
+    // Fall back whenever any coordinate is outside a safe i32 range.
+    let lo = _mm256_set1_pd(-1.0e9);
+    let hi = _mm256_set1_pd(1.0e9);
+    let in_range = _mm256_and_pd(
+        _mm256_cmp_pd(coord, lo, _CMP_GE_OQ),
+        _mm256_cmp_pd(coord, hi, _CMP_LE_OQ),
+    );
+    if _mm256_movemask_pd(in_range) != 0xF {
+        return false;
+    }
+    let medv = _mm256_set1_pd(median);
+    let thv = _mm256_set1_pd(threshold);
+    let abs = _mm256_andnot_pd(_mm256_set1_pd(-0.0), _mm256_sub_pd(c0v, medv));
+    let gt = _mm256_cmp_pd(abs, thv, _CMP_GT_OQ);
+    let level = _mm256_blendv_pd(c0v, medv, gt);
+    _mm256_storeu_pd(slopes.as_mut_ptr(), level);
+    let ci_i = _mm256_cvttpd_epi32(coord);
+    let ci_d = _mm256_cvtepi32_pd(ci_i);
+    let frac = _mm256_sub_pd(coord, ci_d);
+    let pos = _mm256_mul_pd(frac, _mm256_set1_pd(SINC_PHASE_COUNT as f64));
+    let zero = _mm_setzero_si128();
+    let pi = _mm256_cvttpd_epi32(pos);
+    let pi = _mm_max_epi32(pi, zero);
+    let pi = _mm_min_epi32(pi, _mm_set1_epi32((SINC_PHASE_COUNT - 1) as i32));
+    let alpha_d = _mm256_sub_pd(pos, _mm256_cvtepi32_pd(pi));
+    _mm_storeu_ps(alphas.as_mut_ptr(), _mm256_cvtpd_ps(alpha_d));
+    let row = _mm_slli_epi32(pi, 4);
+    debug_assert_eq!(SINC_TAP_COUNT, 16);
+    _mm_storeu_si128(rowoffs.as_mut_ptr() as *mut __m128i, row);
+    let st = _mm_sub_epi32(ci_i, _mm_set1_epi32(half));
+    let st = _mm_max_epi32(st, zero);
+    let st = _mm_min_epi32(st, _mm_set1_epi32(max_start));
+    _mm_storeu_si128(starts.as_mut_ptr() as *mut __m128i, st);
+    true
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+#[inline(always)]
+unsafe fn gather_spline_4(
+    buf: &[f32],
+    sinc_lut: &[f32],
+    starts: &[i32; 4],
+    rowoffs: &[i32; 4],
+    alphas: &[f32; 4],
+    slopes: &[f64; 4],
+    out: *mut f32,
+) {
+    use std::arch::x86_64::*;
+    #[inline(always)]
+    unsafe fn lane8(
+        buf: &[f32],
+        sinc_lut: &[f32],
+        k: usize,
+        starts: &[i32; 4],
+        rowoffs: &[i32; 4],
+        alphas: &[f32; 4],
+        off: usize,
+    ) -> (__m256d, __m256d) {
+        let b = buf.as_ptr().add(*starts.get_unchecked(k) as usize + off);
+        let ws_ptr = sinc_lut.as_ptr().add(*rowoffs.get_unchecked(k) as usize + off);
+        let we_ptr = ws_ptr.add(SINC_TAP_COUNT);
+        let alpha = _mm256_set1_ps(*alphas.get_unchecked(k));
+        let ws = _mm256_loadu_ps(ws_ptr);
+        let we = _mm256_loadu_ps(we_ptr);
+        let w = _mm256_fmadd_ps(alpha, _mm256_sub_ps(we, ws), ws);
+        let p = _mm256_mul_ps(_mm256_loadu_ps(b), w);
+        (
+            _mm256_cvtps_pd(_mm256_castps256_ps128(p)),
+            _mm256_cvtps_pd(_mm256_extractf128_ps(p, 1)),
+        )
+    }
+    #[inline(always)]
+    unsafe fn add_cols(
+        acc: __m256d,
+        r0: __m256d,
+        r1: __m256d,
+        r2: __m256d,
+        r3: __m256d,
+    ) -> __m256d {
+        let t0 = _mm256_unpacklo_pd(r0, r1);
+        let t1 = _mm256_unpackhi_pd(r0, r1);
+        let t2 = _mm256_unpacklo_pd(r2, r3);
+        let t3 = _mm256_unpackhi_pd(r2, r3);
+        let c0 = _mm256_permute2f128_pd(t0, t2, 0x20);
+        let c1 = _mm256_permute2f128_pd(t1, t3, 0x20);
+        let c2 = _mm256_permute2f128_pd(t0, t2, 0x31);
+        let c3 = _mm256_permute2f128_pd(t1, t3, 0x31);
+        let acc = _mm256_add_pd(acc, c0);
+        let acc = _mm256_add_pd(acc, c1);
+        let acc = _mm256_add_pd(acc, c2);
+        _mm256_add_pd(acc, c3)
+    }
+    let mut acc = _mm256_setzero_pd();
+    let mut off = 0usize;
+    while off < SINC_TAP_COUNT {
+        let (l0, h0) = lane8(buf, sinc_lut, 0, starts, rowoffs, alphas, off);
+        let (l1, h1) = lane8(buf, sinc_lut, 1, starts, rowoffs, alphas, off);
+        let (l2, h2) = lane8(buf, sinc_lut, 2, starts, rowoffs, alphas, off);
+        let (l3, h3) = lane8(buf, sinc_lut, 3, starts, rowoffs, alphas, off);
+        acc = add_cols(acc, l0, l1, l2, l3);
+        acc = add_cols(acc, h0, h1, h2, h3);
+        off += 8;
+    }
+    let sl = _mm256_loadu_pd(slopes.as_ptr());
+    let r = _mm256_mul_pd(acc, sl);
+    _mm_storeu_ps(out, _mm256_cvtpd_ps(r));
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+#[inline(always)]
+unsafe fn gather_spline_4(
+    buf: &[f32],
+    sinc_lut: &[f32],
+    starts: &[i32; 4],
+    rowoffs: &[i32; 4],
+    alphas: &[f32; 4],
+    slopes: &[f64; 4],
+    out: *mut f32,
+) {
+    for k in 0..4 {
+        let b = &buf[starts[k] as usize..starts[k] as usize + SINC_TAP_COUNT];
+        let ws = &sinc_lut[rowoffs[k] as usize..rowoffs[k] as usize + SINC_TAP_COUNT];
+        let we = &sinc_lut
+            [rowoffs[k] as usize + SINC_TAP_COUNT..rowoffs[k] as usize + 2 * SINC_TAP_COUNT];
+        let mut result = 0.0f64;
+        for t in 0..SINC_TAP_COUNT {
+            let weight = alphas[k].mul_add(we[t] - ws[t], ws[t]);
+            result += f64::from(b[t] * weight);
+        }
+        *out.add(k) = (slopes[k] * result) as f32;
     }
 }
 
@@ -1041,6 +1452,51 @@ mod tests {
             let (value, _) = eval_spline_value_deriv_k::<1>(&t, &c, nt, &mut span, x[i]);
             assert!((value - y[i]).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn wow_median_mad_accepts_non_monotone_xq() {
+        // Linear slopes +1 on [0, 2) and -2 on [2, 4]. With unsorted xq the
+        // contiguous-run fast path is invalid and must fall back to per-point
+        // evaluation: slopes are [-2, 1, -2, 1] -> sorted [-2, -2, 1, 1].
+        let pp = PPoly {
+            breaks: vec![0.0, 2.0, 4.0],
+            coeffs: vec![vec![1.0, -2.0], vec![0.0, 4.0]],
+        };
+        let xq = [3.0, 0.5, 3.5, 1.0];
+        let (median, mad) = wow_median_mad(&pp, &xq);
+        assert_eq!(median, -0.5);
+        assert_eq!(mad, 1.5);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+    #[test]
+    fn prep_linear4_falls_back_for_out_of_i32_coords() {
+        let pp = PPoly {
+            breaks: vec![0.0, 10.0],
+            coeffs: vec![vec![1.0e12], vec![0.0]],
+        };
+        let xq = [1.0, 2.0, 3.0, 4.0];
+        let mut starts = [0i32; 4];
+        let mut rowoffs = [0i32; 4];
+        let mut alphas = [0.0f32; 4];
+        let mut slopes = [0.0f64; 4];
+        let ok = unsafe {
+            prep_linear4(
+                &pp,
+                xq.as_ptr(),
+                0,
+                0.0,
+                0.001,
+                7,
+                1000,
+                &mut starts,
+                &mut rowoffs,
+                &mut alphas,
+                &mut slopes,
+            )
+        };
+        assert!(!ok);
     }
 
     #[test]

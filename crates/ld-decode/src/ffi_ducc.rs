@@ -21,16 +21,22 @@ use std::sync::OnceLock;
 unsafe extern "C" {
     fn duccq_sse2_fft(n: c_int, inp: *const f64, out: *mut f64);
     fn duccq_sse2_ifft(n: c_int, inp: *const f64, out: *mut f64);
+    fn duccq_sse2_fft_f32(n: c_int, inp: *const f32, out: *mut f32);
+    fn duccq_sse2_ifft_f32(n: c_int, inp: *const f32, out: *mut f32);
     fn duccq_sse2_rfft(n: c_int, inp: *const f64, out: *mut f64);
     fn duccq_sse2_rfft_f32(n: c_int, inp: *const f32, out: *mut f32);
     fn duccq_sse2_irfft(n: c_int, inp: *const f64, out: *mut f64);
     fn duccq_avx2fma_fft(n: c_int, inp: *const f64, out: *mut f64);
     fn duccq_avx2fma_ifft(n: c_int, inp: *const f64, out: *mut f64);
+    fn duccq_avx2fma_fft_f32(n: c_int, inp: *const f32, out: *mut f32);
+    fn duccq_avx2fma_ifft_f32(n: c_int, inp: *const f32, out: *mut f32);
     fn duccq_avx2fma_rfft(n: c_int, inp: *const f64, out: *mut f64);
     fn duccq_avx2fma_rfft_f32(n: c_int, inp: *const f32, out: *mut f32);
     fn duccq_avx2fma_irfft(n: c_int, inp: *const f64, out: *mut f64);
     fn duccq_avx2_fft(n: c_int, inp: *const f64, out: *mut f64);
     fn duccq_avx2_ifft(n: c_int, inp: *const f64, out: *mut f64);
+    fn duccq_avx2_fft_f32(n: c_int, inp: *const f32, out: *mut f32);
+    fn duccq_avx2_ifft_f32(n: c_int, inp: *const f32, out: *mut f32);
     fn duccq_avx2_rfft(n: c_int, inp: *const f64, out: *mut f64);
     fn duccq_avx2_rfft_f32(n: c_int, inp: *const f32, out: *mut f32);
     fn duccq_avx2_irfft(n: c_int, inp: *const f64, out: *mut f64);
@@ -445,6 +451,43 @@ fn rfft_f32_fn() -> unsafe extern "C" fn(c_int, *const f32, *mut f32) {
     }
 }
 
+/// Forward complex FFT in single precision (complex64 in/out), unnormalized.
+/// Matches `scipy.fft.fft(complex64)`'s ducc c2c<float> path.
+pub fn fft_f32(x: &[Complex32]) -> Vec<Complex32> {
+    let n = x.len() as c_int;
+    let mut out: Vec<Complex32> = Vec::with_capacity(x.len());
+    unsafe { out.set_len(x.len()) };
+    let (f_fft, _) = eng32();
+    unsafe {
+        f_fft(n, x.as_ptr() as *const f32, out.as_mut_ptr() as *mut f32);
+    }
+    out
+}
+
+/// Inverse complex FFT in single precision (complex64 in/out), normalized by
+/// 1/n. Matches `scipy.fft.ifft(complex64)`'s ducc c2c<float> path.
+pub fn ifft_f32(x: &[Complex32]) -> Vec<Complex32> {
+    let n = x.len() as c_int;
+    let mut out: Vec<Complex32> = Vec::with_capacity(x.len());
+    unsafe { out.set_len(x.len()) };
+    let (_, f_ifft) = eng32();
+    unsafe {
+        f_ifft(n, x.as_ptr() as *const f32, out.as_mut_ptr() as *mut f32);
+    }
+    out
+}
+
+fn eng32() -> (
+    unsafe extern "C" fn(c_int, *const f32, *mut f32),
+    unsafe extern "C" fn(c_int, *const f32, *mut f32),
+) {
+    match active_engine() {
+        FftEngine::Sse2 => (duccq_sse2_fft_f32, duccq_sse2_ifft_f32),
+        FftEngine::Avx2Fma => (duccq_avx2fma_fft_f32, duccq_avx2fma_ifft_f32),
+        FftEngine::Avx2 => (duccq_avx2_fft_f32, duccq_avx2_ifft_f32),
+    }
+}
+
 /// Forward real FFT -> half spectrum (len `n/2+1` complex), unnormalized.
 pub fn rfft(x: &[f64]) -> Vec<Complex64> {
     let n = x.len() as c_int;
@@ -577,6 +620,19 @@ fn c2r_f32_batch_fn() -> unsafe extern "C" fn(c_int, c_int, *const f32, isize, *
         FftEngine::Avx2Fma => duccq_avx2fma_c2r_f32_batch_rows,
         FftEngine::Avx2 => duccq_avx2_c2r_f32_batch_rows,
     }
+}
+
+/// Row count to pass to [`irfft_f32_batch_rows_strided`] for `rows` real
+/// transforms: rounded up to a multiple of 4 (at least 4).
+///
+/// The parity SSE2 engine vectorises a batched c2r across rows in groups of
+/// its 4-float lane width; a batch with fewer rows left than the lane width
+/// falls back to the scalar path. Padding with zero rows (whose outputs the
+/// caller discards) puts the real rows on the vectorised path. Each row is an
+/// independent transform, so the real rows' bits are unchanged — gated by
+/// `irfft_f32_batch_matches_scalar_transforms`.
+pub fn f32_c2r_batch_rows(rows: usize) -> usize {
+    rows.max(1).next_multiple_of(4)
 }
 
 /// Batched inverse real FFT in single precision: `k` rows of `n/2+1`
@@ -1082,6 +1138,73 @@ mod tests {
                             g.to_bits(),
                             w.to_bits(),
                             "strided batched irfft ({}) k={k} diverged at index {i}",
+                            engine.name()
+                        );
+                    }
+                }
+            }
+        }
+        TEST_OVERRIDE.with(|c| c.set(None));
+    }
+
+    /// The single-precision batched real inverse (video stack of the demod
+    /// kernel): rows of a k-row batch must match k single-row calls bit for
+    /// bit on the parity engine, including a batch whose last row is zero
+    /// padding (the NTSC kernel pads its 3 rows to the 4-lane group).
+    #[test]
+    fn irfft_f32_batch_matches_scalar_transforms() {
+        let n = 32768usize;
+        let half = n / 2 + 1;
+        let have_avx2 = cpu_has_avx2() && cpu_has_fma();
+        let engines: &[FftEngine] = if have_avx2 {
+            &[FftEngine::Sse2, FftEngine::Avx2, FftEngine::Avx2Fma]
+        } else {
+            &[FftEngine::Sse2]
+        };
+        let mut st = 0xa076_1d64_78bd_642fu64;
+        let mut next = || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            ((st >> 11) as f64 / (1u64 << 53) as f64) - 0.5
+        };
+        for engine in engines {
+            TEST_OVERRIDE.with(|c| c.set(Some(*engine)));
+            let parity = engine.is_parity_reference();
+            for k in [1usize, 2, 3, 4, 8] {
+                let mut x = vec![Complex32::new(0.0, 0.0); k * half];
+                for t in 0..k {
+                    // The last row of the k=4 batch is the zero pad the kernel
+                    // passes; the others carry a half spectrum like the
+                    // single-precision stack produces (including zero bins
+                    // above nh in some rows).
+                    if k == 4 && t == 3 {
+                        continue;
+                    }
+                    for i in 0..half {
+                        let scale = 2f32.powi(((t + i % 5) as i32 % 20) - 10);
+                        let (mut re, mut im) = (next() as f32 * scale, next() as f32 * scale);
+                        if t == 2 && i >= 8193 {
+                            re = 0.0;
+                            im = 0.0;
+                        }
+                        x[t * half + i] = Complex32::new(re, im);
+                    }
+                }
+                let mut want = vec![0.0f32; k * n];
+                for t in 0..k {
+                    let row: Vec<Complex32> = x[t * half..(t + 1) * half].to_vec();
+                    irfft_f32_batch_rows_strided(1, n, &row, half, &mut want[t * n..(t + 1) * n]);
+                }
+                let mut got = vec![0.0f32; k * n];
+                irfft_f32_batch_rows_strided(k, n, &x, half, &mut got);
+                for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                    assert!(g.is_finite(), "non-finite output");
+                    if parity {
+                        assert_eq!(
+                            g.to_bits(),
+                            w.to_bits(),
+                            "batched irfft_f32 ({}) k={k} diverged at index {i}: {g:e} vs {w:e}",
                             engine.name()
                         );
                     }

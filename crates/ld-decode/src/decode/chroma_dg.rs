@@ -101,26 +101,59 @@ fn windows(padded_len: usize, fs_mhz: f64) -> Windows {
     w
 }
 
-fn select_band(
+/// Inverse-transform several selected bands as one batched multi-row c2r
+/// call. Rows are independent, so each band keeps the same arithmetic as a
+/// separate transform; batching lets ducc vectorize across rows.
+fn select_bands(
     spectrum: &[Complex32],
-    band: &Band,
+    bands: &[(&Band, bool)],
     padded_len: usize,
-    quadrature: bool,
 ) -> Vec<f32> {
-    let mut selected = vec![Complex32::new(0.0, 0.0); spectrum.len()];
-    for i in band.lo..band.hi {
-        let v = spectrum[i];
-        let w = band.window[i];
-        let re = v.re * w;
-        let im = v.im * w;
-        selected[i] = if quadrature {
-            Complex32::new(im, -re)
-        } else {
-            Complex32::new(re, im)
-        };
+    let k = bands.len();
+    let stride = spectrum.len();
+    let mut selected = vec![Complex32::new(0.0, 0.0); k * stride];
+    for (row, (band, quadrature)) in bands.iter().enumerate() {
+        let base = row * stride;
+        for i in band.lo..band.hi {
+            let v = spectrum[i];
+            let w = band.window[i];
+            let re = v.re * w;
+            let im = v.im * w;
+            selected[base + i] = if *quadrature {
+                Complex32::new(im, -re)
+            } else {
+                Complex32::new(re, im)
+            };
+        }
     }
-    let mut out = vec![0.0f32; padded_len];
-    ffi_ducc::irfft_f32_batch_rows_strided(1, padded_len, &selected, spectrum.len(), &mut out);
+    let mut out = vec![0.0f32; k * padded_len];
+    if k == 1 {
+        ffi_ducc::irfft_f32_batch_rows_strided(1, padded_len, &selected, stride, &mut out);
+        return out;
+    }
+    // The selected bands are independent transforms; run them concurrently.
+    // ducc's per-call state and force_simul_batch flag are thread-local, so
+    // separate calls produce the same rows as sequential calls.
+    let mut out_rows = out.chunks_mut(padded_len);
+    std::thread::scope(|sc| {
+        let mut handles = Vec::with_capacity(k);
+        for (row, _) in bands.iter().enumerate() {
+            let sel_row = &selected[row * stride..(row + 1) * stride];
+            let out_row = out_rows.next().unwrap();
+            handles.push(sc.spawn(move || {
+                ffi_ducc::irfft_f32_batch_rows_strided(
+                    1,
+                    padded_len,
+                    sel_row,
+                    stride,
+                    out_row,
+                );
+            }));
+        }
+        for h in handles {
+            h.join().expect("chroma DG inverse FFT panicked");
+        }
+    });
     out
 }
 
@@ -147,6 +180,48 @@ fn equalise_chroma_gain(
     out
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn equalise_chroma_gain_phase_avx2(
+    ire: &[f64],
+    level: &[f64],
+    cos_rotation: &[f32],
+    sin_rotation: &[f32],
+    chroma: &[f32],
+    quadrature: &[f32],
+    slope: f64,
+    anchor: f64,
+    out: &mut [f64],
+) -> usize {
+    use std::arch::x86_64::*;
+    let numerator = slope.mul_add(anchor, 1.0);
+    let n = ire.len();
+    let vnum = _mm256_set1_pd(numerator);
+    let vslope = _mm256_set1_pd(slope);
+    let vone = _mm256_set1_pd(1.0);
+    let vneg1 = _mm256_set1_pd(-1.0);
+    let signmask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MIN));
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let lvl = _mm256_loadu_pd(level.as_ptr().add(i));
+        let denom = _mm256_fmadd_pd(lvl, vslope, vone);
+        let gain = _mm256_div_pd(vnum, denom);
+        let cosv = _mm256_cvtps_pd(_mm_loadu_ps(cos_rotation.as_ptr().add(i)));
+        let sinv = _mm256_cvtps_pd(_mm_loadu_ps(sin_rotation.as_ptr().add(i)));
+        let term = _mm256_fmadd_pd(gain, cosv, vneg1);
+        let ch = _mm256_cvtps_pd(_mm_loadu_ps(chroma.as_ptr().add(i)));
+        let irev = _mm256_loadu_pd(ire.as_ptr().add(i));
+        let partial = _mm256_fmadd_pd(ch, term, irev);
+        let quad = _mm256_cvtps_pd(_mm_loadu_ps(quadrature.as_ptr().add(i)));
+        let negq = _mm256_xor_pd(quad, signmask);
+        let gsin = _mm256_mul_pd(gain, sinv);
+        let res = _mm256_fmadd_pd(negq, gsin, partial);
+        _mm256_storeu_pd(out.as_mut_ptr().add(i), res);
+        i += 4;
+    }
+    i
+}
+
 fn equalise_chroma_gain_phase(
     ire: &[f64],
     level: &[f64],
@@ -162,7 +237,28 @@ fn equalise_chroma_gain_phase(
     let numerator = slope.mul_add(anchor, 1.0);
     let n = ire.len();
     let mut out = vec![0.0f64; n];
-    for i in 0..n {
+    let mut start = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            start = unsafe {
+                equalise_chroma_gain_phase_avx2(
+                    ire,
+                    level,
+                    cos_rotation,
+                    sin_rotation,
+                    chroma,
+                    quadrature,
+                    slope,
+                    anchor,
+                    &mut out,
+                )
+            };
+        }
+    }
+    for i in start..n {
         let gain = numerator / level[i].mul_add(slope, 1.0);
         let term = gain.mul_add(cos_rotation[i] as f64, -1.0);
         let partial = (chroma[i] as f64).mul_add(term, ire[i]);
@@ -241,10 +337,94 @@ unsafe fn numpy_trig_f32_fma(input: &[f32], want_cos: bool, out: &mut [f32]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn numpy_trig_f32_avx2(input: &[f32], want_cos: bool, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = input.len();
+    let two_over_pi = _mm256_set1_ps(TWO_OVER_PI);
+    let magic = _mm256_set1_ps(RINT_MAGIC);
+    let c1 = _mm256_set1_ps(CODY_C1);
+    let c2 = _mm256_set1_ps(CODY_C2);
+    let c3 = _mm256_set1_ps(CODY_C3);
+    let c8 = _mm256_set1_ps(COS_INVF8);
+    let c6 = _mm256_set1_ps(COS_INVF6);
+    let c4 = _mm256_set1_ps(COS_INVF4);
+    let c2p = _mm256_set1_ps(COS_INVF2);
+    let c0 = _mm256_set1_ps(COS_INVF0);
+    let s9 = _mm256_set1_ps(SIN_INVF9);
+    let s7 = _mm256_set1_ps(SIN_INVF7);
+    let s5 = _mm256_set1_ps(SIN_INVF5);
+    let s3 = _mm256_set1_ps(SIN_INVF3);
+    let zero = _mm256_setzero_ps();
+    let max_cody = _mm256_set1_ps(if want_cos { 71476.0625f32 } else { 117435.992f32 });
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let one_i = _mm256_set1_epi32(1);
+    let two_i = _mm256_set1_epi32(2);
+    let zero_i = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let x = _mm256_loadu_ps(input.as_ptr().add(i));
+        let quadrant = _mm256_mul_ps(x, two_over_pi);
+        let q = _mm256_sub_ps(_mm256_add_ps(quadrant, magic), magic);
+        let mut r = _mm256_fmadd_ps(q, c1, x);
+        r = _mm256_fmadd_ps(q, c2, r);
+        r = _mm256_fmadd_ps(q, c3, r);
+        let x2 = _mm256_mul_ps(r, r);
+        let cosv = _mm256_fmadd_ps(
+            _mm256_fmadd_ps(
+                _mm256_fmadd_ps(_mm256_fmadd_ps(c8, x2, c6), x2, c4),
+                x2,
+                c2p,
+            ),
+            x2,
+            c0,
+        );
+        let mut sinv = _mm256_fmadd_ps(s9, x2, s7);
+        sinv = _mm256_fmadd_ps(sinv, x2, s5);
+        sinv = _mm256_fmadd_ps(sinv, x2, s3);
+        sinv = _mm256_fmadd_ps(sinv, x2, zero);
+        sinv = _mm256_fmadd_ps(sinv, r, r);
+        let mut iq = _mm256_cvttps_epi32(q);
+        if want_cos {
+            iq = _mm256_add_epi32(iq, one_i);
+        }
+        let even = _mm256_cmpeq_epi32(_mm256_and_si256(iq, one_i), zero_i);
+        let mut val = _mm256_blendv_ps(cosv, sinv, _mm256_castsi256_ps(even));
+        let negate = _mm256_cmpeq_epi32(_mm256_and_si256(iq, two_i), two_i);
+        let neg = _mm256_sub_ps(zero, val);
+        val = _mm256_blendv_ps(val, neg, _mm256_castsi256_ps(negate));
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), val);
+        let absx = _mm256_and_ps(x, abs_mask);
+        let special = _mm256_or_ps(
+            _mm256_cmp_ps(x, x, _CMP_UNORD_Q),
+            _mm256_cmp_ps(absx, max_cody, _CMP_GT_OQ),
+        );
+        let spm = _mm256_movemask_ps(special);
+        if spm != 0 {
+            for lane in 0..8 {
+                if spm & (1 << lane) != 0 {
+                    out[i + lane] = numpy_trig_f32_lane(input[i + lane], want_cos);
+                }
+            }
+        }
+        i += 8;
+    }
+    for j in i..n {
+        out[j] = numpy_trig_f32_lane(input[j], want_cos);
+    }
+}
+
 fn numpy_trig_f32(input: &[f32], want_cos: bool) -> Vec<f32> {
     let mut out = vec![0.0f32; input.len()];
     #[cfg(target_arch = "x86_64")]
     {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            unsafe { numpy_trig_f32_avx2(input, want_cos, &mut out) };
+            return out;
+        }
         if std::arch::is_x86_feature_detected!("fma") {
             unsafe { numpy_trig_f32_fma(input, want_cos, &mut out) };
             return out;
@@ -278,28 +458,40 @@ pub(crate) fn correct_chroma_vs_luma(
     let wins = windows(padded_len, fs_mhz);
     let field = guard..guard + n;
 
-    let ire_f32: Vec<f32> = ire.iter().map(|&v| v as f32).collect();
     let mut padded = vec![0.0f32; padded_len];
-    padded[..guard].copy_from_slice(&ire_f32[n - guard..]);
-    padded[guard..guard + n].copy_from_slice(&ire_f32);
+    for i in 0..guard {
+        padded[i] = ire[n - guard + i] as f32;
+    }
+    for i in 0..n {
+        padded[guard + i] = ire[i] as f32;
+    }
     let tail = padded_len - n - guard;
+    let mut wrap = 0usize;
     for i in 0..tail {
-        padded[guard + n + i] = ire_f32[i % n];
+        padded[guard + n + i] = ire[wrap] as f32;
+        wrap += 1;
+        if wrap == n {
+            wrap = 0;
+        }
     }
 
     let spectrum = ffi_ducc::rfft_f32(&padded);
-    let low_full = select_band(&spectrum, &wins.low, padded_len, false);
-    let chroma_full = select_band(&spectrum, &wins.band, padded_len, false);
-    let luma = &low_full[field.clone()];
-    let chroma = &chroma_full[field.clone()];
+    let need_quad = phase != 0.0;
+    let bands: Vec<(&Band, bool)> = if need_quad {
+        vec![(&wins.low, false), (&wins.band, false), (&wins.band, true)]
+    } else {
+        vec![(&wins.low, false), (&wins.band, false)]
+    };
+    let transformed = select_bands(&spectrum, &bands, padded_len);
+    let luma = &transformed[field.start..field.end];
+    let chroma = &transformed[padded_len + field.start..padded_len + field.end];
 
-    let mut out = if phase == 0.0 {
+    let mut out = if !need_quad {
         equalise_chroma_gain(ire, luma, chroma, slope, CHROMA_DG_ANCHOR_IRE)
     } else {
-        let quad_full = select_band(&spectrum, &wins.band, padded_len, true);
-        let quadrature = &quad_full[field];
+        let quadrature = &transformed[2 * padded_len + field.start..2 * padded_len + field.end];
         let factor = (-phase.to_radians()) as f32;
-        let level_f32: Vec<f32> = luma.iter().map(|&v| (v.max(0.0)) as f32).collect();
+        let level_f32: Vec<f32> = luma.iter().map(|&v| v.max(0.0)).collect();
         let rotation: Vec<f32> = level_f32.iter().map(|&v| v * factor).collect();
         let cos_rot = numpy_trig_f32(&rotation, true);
         let sin_rot = numpy_trig_f32(&rotation, false);
@@ -319,6 +511,34 @@ pub(crate) fn correct_chroma_vs_luma(
         scale_luma_above_blanking(&mut out, ire, chroma, luma_gain);
     }
     out
+}
+
+/// Deferred TBC output chroma-DG correction parameters (captured on the
+/// decode thread, applied on the writer thread before encoding).
+#[derive(Clone, Copy)]
+pub struct ChromaDgOutput {
+    pub out_scale: f64,
+    pub vsync_ire: f64,
+    pub output_zero: f64,
+    pub outfreq: f64,
+    pub slope: f64,
+    pub phase: f64,
+    pub luma_gain: f64,
+}
+
+impl ChromaDgOutput {
+    pub fn apply(&self, picture: &[u16]) -> Vec<u16> {
+        apply_output_picture(
+            picture,
+            self.out_scale,
+            self.vsync_ire,
+            self.output_zero,
+            self.outfreq,
+            self.slope,
+            self.phase,
+            self.luma_gain,
+        )
+    }
 }
 
 /// Port of `apply_chroma_dg_correction_output`: correct a field's output-unit

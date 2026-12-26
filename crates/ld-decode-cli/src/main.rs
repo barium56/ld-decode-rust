@@ -5,6 +5,7 @@
 mod async_db;
 mod async_writer;
 mod db;
+mod ldf_out;
 mod prefetch;
 mod reader;
 mod writer;
@@ -113,14 +114,6 @@ struct Args {
     /// is byte-identical to the CPU kernel -- and therefore to Python 8.0.
     #[arg(long)]
     gpu: bool,
-    /// Run the *fast* GPU demodulator instead (Stockham FFT and the device's
-    /// `atan2`; not byte-identical)
-    #[arg(long)]
-    gpu_fast: bool,
-    /// Precision of --gpu-fast: `double` (default) or `single`. --gpu is
-    /// always double.
-    #[arg(long, value_enum)]
-    gpu_precision: Option<GpuPrecision>,
     /// Source is in NTSC-J format (IRE 0 black): `black16bIre` stays at the
     /// 0 IRE level instead of NTSC's 7.5 IRE setup.
     #[arg(long = "NTSCJ", short = 'j', visible_aliases = ["ntscj", "ntsc-j"])]
@@ -191,7 +184,7 @@ struct Args {
     /// ~44055.944 Hz); ignored with a warning on PAL
     #[arg(long = "ntsc_audio_rate")]
     ntsc_audio_rate: bool,
-    /// Enable AC3 audio decoding (NTSC only; not ported)
+    /// Enable AC3 audio decoding (NTSC only; writes .ac3sym)
     #[arg(long = "AC3", alias = "ac3")]
     ac3: bool,
     /// Smoothing applied to the wow level adjustment (0 disables)
@@ -222,47 +215,45 @@ struct Args {
     /// Do not run the chroma differential-gain/phase servo
     #[arg(long = "no_chroma_dg", alias = "no-chroma-dg")]
     no_chroma_dg: bool,
-    /// Scale luminance so the VITS white bar reads 100 IRE (not ported)
+    /// Scale luminance so the VITS white bar reads 100 IRE
     #[arg(long = "vits_white_level", alias = "vits-white-level")]
     vits_white_level: bool,
-    /// Enable additional VITS metrics (not ported)
+    /// Enable additional VITS metrics
     #[arg(long = "verboseVITS", alias = "verbose-vits")]
     verbose_vits: bool,
-    /// Write the input portion being decoded to a .ldf (not ported)
+    /// Write the input portion being decoded to a .ldf
     #[arg(long = "write-test-ldf", value_name = "OUTPUT.LDF")]
     write_test_ldf: Option<String>,
-    /// Write the intermediate RF TBC data (not ported)
+    /// Write the intermediate RF TBC data to <outfile>.tbc.ldf
     #[arg(long = "RF_TBC", alias = "rf-tbc")]
     rf_tbc: bool,
-    /// Automatic RF echo cancellation (not ported)
+    /// Automatic RF echo cancellation (forces serial demod)
     #[arg(long = "rf_echo_cancel")]
     rf_echo_cancel: bool,
-    /// Manual RF echo taps as delay:amplitude pairs (not ported)
+    /// Manual RF echo taps as comma-separated delay:amplitude pairs
     #[arg(long = "rf_echo", default_value = "")]
     rf_echo: String,
-    /// PAL V4300D coherent clock-spur subtract (not ported)
+    /// PAL V4300D coherent clock-spur subtract
     #[arg(long = "V4300D_coherent_subtract")]
     v4300d_coherent_subtract: bool,
-    /// Legacy alias for --V4300D_coherent_subtract (not ported)
+    /// Legacy alias for --V4300D_coherent_subtract
     #[arg(long = "V4300D_notch_filter", short = 'V')]
     v4300d_notch_filter: bool,
     /// Obsolete no-video defer switch (accepted; no effect)
     #[arg(long = "V4300D_no_defer")]
     v4300d_no_defer: bool,
-    /// NTSC AC3 carrier canceller (not ported)
+    /// NTSC AC3 carrier canceller
     #[arg(long = "audio_carrier_cancel")]
     audio_carrier_cancel: bool,
+    /// PAL audio image canceller (PAL only; needs analog audio)
+    #[arg(long = "pal_audio_image_cancel")]
+    pal_audio_image_cancel: bool,
     /// Process demodulation on the worker threads only (disables speculative
     /// field jobs with -t > 1, matching rev8)
     #[arg(long = "demod-threads-only")]
     demod_threads_only: bool,
-    /// Opt in to tolerant speculative field handling with -t > 1: accept
-    /// dead-band tracking trims on in-flight fields, as ld-decode 8.0 does by
-    /// default (default here: decode fields with current parameters)
-    #[arg(long = "tolerant-speculation")]
-    tolerant_speculation: bool,
-    /// Require exact parameter matches for speculative field work (default;
-    /// overrides --tolerant-speculation)
+    /// Accepted for compatibility with the reference; Rust always uses exact
+    /// parameter matches for speculative field work (no effect)
     #[arg(long = "exact-speculation")]
     exact_speculation: bool,
     /// Enable line_profiler (accepted; no effect)
@@ -608,12 +599,6 @@ fn utc_clock(secs: i64, millis: u32) -> (i32, u32, u32, u32, u32, u32, u32) {
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-enum GpuPrecision {
-    Single,
-    Double,
-}
-
 fn main() -> Result<()> {
     // Reference main(): `-v`/`--version` answers before argparse so the
     // positionals are not demanded first (and it is listed in --help).
@@ -677,31 +662,19 @@ fn main() -> Result<()> {
         args.threads
     };
 
-    // 8.0 features outside the ported `.tbc`/`.pcm`/`.efm`/`.tbc.db` scope are
-    // refused with a clear message instead of being silently ignored.
-    if args.ac3 {
-        anyhow::bail!("AC3 audio decoding is not yet ported to ld-decode-rust");
-    }
-    if args.rf_tbc {
-        anyhow::bail!("--RF_TBC is not yet ported to ld-decode-rust");
-    }
-    if args.write_test_ldf.is_some() {
-        anyhow::bail!("--write-test-ldf is not yet ported to ld-decode-rust");
-    }
-    if args.rf_echo_cancel || !args.rf_echo.is_empty() {
-        anyhow::bail!("RF echo cancellation (--rf_echo/--rf_echo_cancel) is not yet ported to ld-decode-rust");
-    }
-    if pal && (args.v4300d_coherent_subtract || args.v4300d_notch_filter) {
-        anyhow::bail!("PAL V4300D clock-spur filtering is not yet ported to ld-decode-rust");
-    }
-    if !pal && args.audio_carrier_cancel {
-        anyhow::bail!("--audio_carrier_cancel is not yet ported to ld-decode-rust");
-    }
-    if args.vits_white_level {
-        anyhow::bail!("the VITS white-level servo (--vits_white_level) is not yet ported to ld-decode-rust");
-    }
-    if args.verbose_vits {
-        anyhow::bail!("--verboseVITS is not yet ported to ld-decode-rust");
+    // Reference main.py safety check: --write-test-ldf must not overwrite the
+    // input file (lexical abspath comparison, before the input is opened).
+    if let Some(wtl) = args.write_test_ldf.as_deref() {
+        let input_abs = std::path::absolute(&args.infile)
+            .unwrap_or_else(|_| std::path::PathBuf::from(&args.infile));
+        let output_abs = std::path::absolute(wtl)
+            .unwrap_or_else(|_| std::path::PathBuf::from(wtl));
+        if input_abs == output_abs {
+            eprintln!("ERROR: --write-test-ldf output file cannot be the same as input file");
+            eprintln!("Input:  {}", args.infile);
+            eprintln!("Output: {wtl}");
+            std::process::exit(1);
+        }
     }
 
     // Mirror the reference logging: terminal gets INFO+, `<outfile>.log`
@@ -776,8 +749,6 @@ fn main() -> Result<()> {
     request.system = if args.pal { ColorSystem::Pal } else { ColorSystem::Ntsc };
     request.mtf_level = args.mtf;
     request.mtf_offset = args.mtf_offset;
-    request.tolerant_speculation = args.tolerant_speculation;
-    request.exact_speculation = args.exact_speculation;
     request.demod_threads_only = args.demod_threads_only;
     request.use_agc = !args.no_agc;
     request.do_dod = !args.no_dod;
@@ -804,6 +775,19 @@ fn main() -> Result<()> {
     request.chroma_dg = !args.no_chroma_dg;
     request.calibration_frames = args.calibration_frames.max(0) as u64;
     request.vits_white_level = args.vits_white_level;
+    request.verbose_vits = args.verbose_vits;
+    request.ac3 = args.ac3;
+    request.write_rf_tbc = args.rf_tbc;
+    if !args.rf_echo.is_empty() {
+        request.rf_echo_taps = parse_rf_echo_taps(&args.rf_echo)?;
+        request.rf_echo_cancel = false;
+    } else {
+        request.rf_echo_cancel = args.rf_echo_cancel;
+    }
+    request.v4300d_coherent_subtract = args.v4300d_coherent_subtract;
+    request.v4300d_notch_filter = args.v4300d_notch_filter;
+    request.audio_carrier_cancel = args.audio_carrier_cancel;
+    request.pal_audio_image_cancel = args.pal_audio_image_cancel;
     request.ntsc_color_notch = !pal && args.ntsc_color_notch;
     request.efm_demod = match args.efm_demod {
         EfmDemodArg::Pll => EfmDemodKind::Pll,
@@ -852,7 +836,7 @@ fn main() -> Result<()> {
             .insert("audio_filterwidth".into(), v * 1.0e6);
     }
 
-    ld_decode::set_worker_threads(threads);
+    ld_decode::set_worker_threads_mode(threads, args.gpu);
     tracing::info!(
         "Worker threads: {} demod budget, {} tail pool (sinc gather / assembly)",
         threads,
@@ -901,7 +885,27 @@ fn main() -> Result<()> {
     };
     // The writer's per-field file writes run on a dedicated thread (FIFO, so
     // the byte stream is identical to the inline loop) and overlap the decode
-    // serial tail instead of extending it.
+    // serial tail instead of extending it. EFM demodulation is stateful but
+    // only depends on field order, so it runs on the same FIFO thread unless
+    // the debug dump path is requested.
+    let defer_efm = !args.no_efm && !to_stdout && std::env::var_os("LD_DUMP_PLL").is_none();
+    let efm_processor = defer_efm.then(|| ld_decode::EfmProcessor::new(&spec));
+    // `--RF_TBC` and `--AC3` sidecars (both output modes; none for stdout).
+    let rftbc = if args.rf_tbc && !to_stdout {
+        Some(ldf_out::LdfWriter::create(std::path::Path::new(&format!(
+            "{outfile}.tbc.ldf"
+        )))?)
+    } else {
+        None
+    };
+    let ac3sym = if args.ac3 && !to_stdout {
+        Some(std::io::BufWriter::new(
+            File::create(format!("{outfile}.ac3sym"))
+                .with_context(|| format!("creating {outfile}.ac3sym"))?,
+        ))
+    } else {
+        None
+    };
     let mut writer = if output_cvbs {
         let opts = ld_decode::CvbsOptions {
             out_base: std::path::PathBuf::from(&outfile),
@@ -915,10 +919,11 @@ fn main() -> Result<()> {
             system: if pal { "PAL" } else { "NTSC" },
             version: ld_decode::REFERENCE_VERSION.to_string(),
         };
-        async_writer::AsyncDecodeWriter::new(DecodeWriter::new_cvbs(
-            ld_decode::CvbsWriter::new(opts)?,
-            pre_efm,
-        )?)
+        async_writer::AsyncDecodeWriter::new(
+            DecodeWriter::new_cvbs(ld_decode::CvbsWriter::new(opts)?, pre_efm)?
+                .with_efm_processor(efm_processor)
+                .with_ldf_outputs(rftbc, ac3sym),
+        )
     } else {
         let luma: Box<dyn std::io::Write + Send> = if to_stdout {
             Box::new(std::io::stdout())
@@ -953,22 +958,18 @@ fn main() -> Result<()> {
                 &format!("{outfile}.tbc.db"),
             ))?)
         };
-        async_writer::AsyncDecodeWriter::new(DecodeWriter::new(luma, audio, efm, pre_efm, db)?)
+        async_writer::AsyncDecodeWriter::new(
+            DecodeWriter::new(luma, audio, efm, pre_efm, db)?
+                .with_efm_processor(efm_processor)
+                .with_ldf_outputs(rftbc, ac3sym),
+        )
     };
 
     let mut decoder = Decoder::new(Arc::clone(&spec), 0);
-    if args.gpu && args.gpu_fast {
-        anyhow::bail!("--gpu and --gpu-fast are different demodulators; pick one");
-    }
-    if args.gpu && args.gpu_precision.is_some() {
-        anyhow::bail!("--gpu-precision applies to --gpu-fast only (--gpu is always double)");
-    }
-    if args.gpu || args.gpu_fast {
-        let gpu_flag = if args.gpu { "--gpu" } else { "--gpu-fast" };
-        let f64 = args.gpu_precision != Some(GpuPrecision::Single);
-        match decoder.enable_gpu(args.gpu, f64) {
+    if args.gpu {
+        match decoder.enable_gpu() {
             Ok(what) => tracing::info!("GPU demodulator: {what}"),
-            Err(e) => anyhow::bail!("{gpu_flag}: {e}"),
+            Err(e) => anyhow::bail!("--gpu: {e}"),
         }
     }
     // Reference `main.py`: `ldd.blackIRE = 7.5` for NTSC unless `--NTSCJ`; the
@@ -981,6 +982,8 @@ fn main() -> Result<()> {
         analog_audio_freq
     });
     decoder.set_digital_audio(!args.no_efm);
+    decoder.set_defer_efm(defer_efm);
+    decoder.set_ac3_output(args.ac3 && !to_stdout);
 
     // Reference `main.py`: `roughseek(start_fileloc, False)` if given, else
     // `roughseek(firstframe * 2)`.
@@ -1042,19 +1045,67 @@ fn main() -> Result<()> {
         }
     }
 
+    // Capture the starting sample position after all seeking/positioning
+    // (reference main.py `--write-test-ldf`).
+    let write_test_start = if args.write_test_ldf.is_some() {
+        Some(decoder.position())
+    } else {
+        None
+    };
+
     let max_frames = Some(args.length);
     let seekable = reader.is_seekable();
     let _wrote_fields = decode_all(
         &mut reader,
         &mut writer,
         spec,
-        decoder,
+        &mut decoder,
         max_frames,
         start_base,
         seekable,
         args.ignoreleadout,
     )?;
+    if let (Some(output_ldf), Some(start_sample)) =
+        (args.write_test_ldf.as_deref(), write_test_start)
+    {
+        let end_sample = decoder.position() + ldf_out::WRITE_TEST_LDF_LOOKAHEAD_SAMPLES;
+        if !ldf_out::write_input_ldf_file(
+            &args.infile,
+            format,
+            output_ldf,
+            start_sample,
+            end_sample,
+        ) {
+            std::process::exit(1);
+        }
+    }
     Ok(())
+}
+
+/// Parse `--rf_echo` taps: comma-separated tokens; only tokens with ':' count,
+/// and their first two ':'-separated fields are floats (reference main.py).
+fn parse_rf_echo_taps(raw: &str) -> Result<Vec<(f64, f64)>> {
+    let mut taps = Vec::new();
+    for p in raw.split(',') {
+        if !p.contains(':') {
+            continue;
+        }
+        let mut it = p.split(':');
+        let delay = it
+            .next()
+            .unwrap_or("")
+            .trim()
+            .parse::<f64>()
+            .with_context(|| format!("invalid --rf_echo tap {p:?}"))?;
+        let amp = it
+            .next()
+            .unwrap_or("")
+            .trim()
+            .parse::<f64>()
+            .with_context(|| format!("invalid --rf_echo tap {p:?}"))?;
+        taps.push((delay, amp));
+    }
+    Ok(taps)
 }
 
 /// Samples of rewind retained below the decoder's earliest need. MTF
@@ -1116,7 +1167,9 @@ fn keep_window(
         ld_decode::teeprintln!("KEEP keep={keep} base={} read_pos={} wlen={}", *base, *read_pos, window.len());
     }
     if keep > *read_pos {
-        ld_decode::teeprintln!("KEEP RESEEK-FWD keep={keep} read_pos={}", *read_pos);
+        if std::env::var_os("LD_TRACE_KEEP").is_some() {
+            ld_decode::teeprintln!("KEEP RESEEK-FWD keep={keep} read_pos={}", *read_pos);
+        }
         reader.seek_samples(keep)?;
         *read_pos = keep;
         window.clear();
@@ -1175,7 +1228,7 @@ fn decode_all(
     reader: &mut DecodeReader,
     writer: &mut async_writer::AsyncDecodeWriter,
     spec: Arc<DecoderSpec>,
-    mut decoder: Decoder,
+    decoder: &mut Decoder,
     max_frames: Option<u64>,
     initial_base: u64,
     seekable: bool,
@@ -1261,7 +1314,6 @@ fn decode_all(
             // it kept this loop reading to the end of the input.
             stalled = false;
         }
-
         let t_d0 = std::time::Instant::now();
         let (consumed, fields) = decoder.decode(&window[skip..], base, final_chunk)?;
         if std::env::var_os("LD_TIMING").is_some() {
@@ -1296,15 +1348,20 @@ fn decode_all(
         // `speculation_log` rows logged while producing these fields (8.0
         // inserts them through the output lane ahead of the field rows).
         writer.write_speculation(decoder.take_speculation_rows())?;
-        let metadata = decoder.metadata();
+        // 8.0 builds the capture row (with its chroma-correction note over
+        // every committed field) only on the first field write and at close;
+        // the per-field snapshots here only refresh the field count.
+        let metadata = decoder.metadata_for_step(fields_written == 0);
         let t_w0 = std::time::Instant::now();
-        for field in &fields {
-            writer.write_writeable(field.clone(), metadata.as_ref())?;
+        let nfields = fields.len();
+        let no_fields = fields.is_empty();
+        for field in fields {
+            writer.write_writeable(field, metadata.as_ref())?;
         }
         if std::env::var_os("LD_TIMING").is_some() {
-            ld_decode::teeprintln!("WRITE fields={} us={}", fields.len(), t_w0.elapsed().as_micros());
+            ld_decode::teeprintln!("WRITE fields={} us={}", nfields, t_w0.elapsed().as_micros());
         }
-        fields_written += fields.len();
+        fields_written += nfields;
         if !ignore_leadout && decoder.lead_out() {
             // Python's main.py stops right after the lead-out frame's second
             // field is written (`ldd.leadOut`), decoding nothing further.
@@ -1324,18 +1381,20 @@ fn decode_all(
             loop {
                 let (consumed, fields) = decoder.decode(&window[skip..], base, true)?;
                 writer.write_speculation(decoder.take_speculation_rows())?;
-                let metadata = decoder.metadata();
-                for field in &fields {
-                    writer.write_writeable(field.clone(), metadata.as_ref())?;
+                let metadata = decoder.metadata_for_step(fields_written == 0);
+                let nfields = fields.len();
+                let no_fields = fields.is_empty();
+                fields_written += nfields;
+                for field in fields {
+                    writer.write_writeable(field, metadata.as_ref())?;
                 }
-                fields_written += fields.len();
                 if !ignore_leadout && decoder.lead_out() {
                     break;
                 }
                 if max_fields.is_some_and(|m| fields_written >= m) {
                     break;
                 }
-                if fields.is_empty() && consumed == last_consumed {
+                if no_fields && consumed == last_consumed {
                     break;
                 }
                 last_consumed = consumed;
@@ -1361,7 +1420,7 @@ fn decode_all(
             .div_euclid(blocksize)
             * blocksize;
         keep_window(&mut pf, &mut window, head, &mut base, &mut read_pos, &mut skip)?;
-        stalled = fields.is_empty() && consumed == last_consumed;
+        stalled = no_fields && consumed == last_consumed;
         last_consumed = consumed;
     }
 
@@ -1557,8 +1616,14 @@ fn run_seek(
 
         // Home in: two fields per frame. The reference advances from the start
         // field the scan was given (not the matched field): `curfield +=
-        // ((target - fnr) * 2) - 1`.
-        startfield = (hit.startfield + ((target - hit.frame) * 2) as f64 - 1.0).max(0.0);
+        // ((target - fnr) * 2) - 1`. A negative result makes its next
+        // `seek_getframenr` re-read the clamped head field and find no frame
+        // (no log line), ending the seek; stop here with the same result.
+        let next = hit.startfield + ((target - hit.frame) * 2) as f64 - 1.0;
+        if next < 0.0 {
+            return Ok(false);
+        }
+        startfield = next;
     }
 
     Ok(false)
@@ -1588,12 +1653,25 @@ mod tests {
     }
 
     #[test]
-    fn tolerant_speculation_is_opt_in() {
-        let default_args = Args::parse_from(["ld-decode", "in.s16", "out"]);
-        assert!(!default_args.tolerant_speculation);
-        assert!(!DecodeRequest::default().tolerant_speculation);
+    fn speculation_flags_contract() {
+        assert!(Args::try_parse_from([
+            "ld-decode",
+            "in.s16",
+            "out",
+            "--tolerant-speculation"
+        ])
+        .is_err());
+        // --exact-speculation stays as a compatibility no-op.
+        let args = Args::parse_from(["ld-decode", "in.s16", "out", "--exact-speculation"]);
+        assert!(args.exact_speculation);
+    }
 
-        let args = Args::parse_from(["ld-decode", "in.s16", "out", "--tolerant-speculation"]);
-        assert!(args.tolerant_speculation);
+    #[test]
+    fn gpu_fast_and_precision_flags_are_removed() {
+        for flag in ["--gpu-fast", "--gpu-precision"] {
+            assert!(Args::try_parse_from(["ld-decode", "in.s16", "out", flag]).is_err());
+        }
+        let args = Args::parse_from(["ld-decode", "in.s16", "out", "--gpu"]);
+        assert!(args.gpu);
     }
 }

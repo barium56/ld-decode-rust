@@ -180,11 +180,13 @@ impl DbWriter {
         })
     }
 
-    /// Record one written field, mirroring the reference `writeout`: ensure the
-    /// `capture` / `pcm_audio_parameters` rows exist (insert on the first
-    /// field, re-UPDATE afterwards) and insert the field's rows. All the
-    /// field's SQL runs in one transaction committed per field, like the
-    /// reference (which calls `commit()` at the end of every writeout).
+    /// Record one written field, mirroring the reference `writeout`: on the
+    /// first field `build_sqlite_metadata` inserts and commits the `capture` /
+    /// `pcm_audio_parameters` rows in their own transaction; the field's rows
+    /// (`field_record` and friends, plus the `update_sqlite_field_count`
+    /// UPDATE) then commit in a transaction of their own, like every later
+    /// field. Keeping those two first-field commits separate matches the
+    /// reference database's SQLite header change counter byte for byte.
     /// `field_id` is the 0-based index of this field among those written (the
     /// reference's `fields_written` counter, pre-increment).
     pub fn write_field(
@@ -193,23 +195,24 @@ impl DbWriter {
         metadata: &DecoderMetadata,
         field_id: usize,
     ) -> Result<()> {
+        // Reference order: `_write_field_db` calls `build_sqlite_metadata()`
+        // (insert + commit) before inserting the first field's rows, so the
+        // first field is two transactions, not one.
+        if self.capture_id.is_none() {
+            let tx = self.conn.transaction()?;
+            let id = insert_capture(&tx, metadata)?;
+            insert_pcm(&tx, id)?;
+            tx.commit()?;
+            self.capture_id = Some(id);
+        }
+        let capture_id = self.capture_id.expect("capture row inserted above");
+
         let tx = self.conn.transaction()?;
         // Everything except `number_of_sequential_fields` in the capture row
-        // (and the whole pcm row) is constant for the whole decode, so the
-        // UPDATE pair only runs on the first field; the sequential-field
-        // count is refreshed per field (it grows as the decode proceeds).
-        let capture_id = match self.capture_id {
-            Some(id) => {
-                update_sequential_fields(&tx, id, metadata)?;
-                id
-            }
-            None => {
-                let id = insert_capture(&tx, metadata)?;
-                insert_pcm(&tx, id)?;
-                id
-            }
-        };
-        self.capture_id = Some(capture_id);
+        // (and the whole pcm row) is constant for the whole decode, so only
+        // the sequential-field count is refreshed per field, like the
+        // reference's `update_sqlite_field_count`.
+        update_sequential_fields(&tx, capture_id, metadata)?;
 
         let field_id = field_id as i64;
 

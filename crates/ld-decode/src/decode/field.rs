@@ -12,7 +12,7 @@ use crate::decode::dropouts;
 use rayon::prelude::*;
 
 use crate::optimized::{
-    eval_spline_at, make_interp_spline_scaled, scale_spline,
+    eval_spline_at, make_interp_spline_scaled, scale_spline, scale_spline_pair,
     sinc_lut, spline_pieces_from_bspline, PPoly,
 };
 use crate::spec::{CalibLevels, DecoderSpec};
@@ -110,7 +110,10 @@ impl PrevField {
 pub(crate) struct FieldData {
     pub input: Vec<f32>,
     pub video: VideoChannels,
-    pub rfhpf: Vec<f32>,
+    pub rfhpf: Arc<Vec<f32>>,
+    /// Background `std_f32(rfhpf)` job started as soon as the rfhpf channel is
+    /// assembled, joined during `finish_field`.
+    pub rf_std_pending: Option<std::thread::JoinHandle<f64>>,
     /// Stage-2 filtered analog audio, [left, right] (after `audio_phase2`);
     /// f64 like Python's fast-path result. Filled lazily from `audio_pend`
     /// right before the audio downscale consumes it.
@@ -143,6 +146,9 @@ impl Drop for FieldData {
             while cell.get().is_none() {
                 std::thread::yield_now();
             }
+        }
+        if let Some(h) = self.rf_std_pending.take() {
+            let _ = h.join();
         }
     }
 }
@@ -188,6 +194,10 @@ pub(crate) struct Field {
     pub phase_adjust_median: f64,
     pub field_phase_id: i64,
     pub phase_id_fallback: bool,
+    /// PAL 4-field position from line 6 / parity, and the burst phase on
+    /// lines 7/11/15/19 in half-cycles (see `settle_pal_phase_id`).
+    pub phase_m4: Option<i64>,
+    pub burst_phase: Option<f64>,
     pub line0loc: Option<f64>,
     pub trust_window: bool,
     pub decoded_imtf_strength: f64,
@@ -197,10 +207,16 @@ pub(crate) struct Field {
     pub out_scale: f64,
     /// The TBC picture (u16) once downscaled.
     pub dspicture: Vec<u16>,
+    /// The picture to write when it differs from `dspicture` (the PAL audio
+    /// image canceller's cleaned picture); empty when absent.
+    pub dspicture_out: Vec<u16>,
     /// Dropout detection result, computed as a side task during downscale and
     /// consumed by buildmetadata (dropouts are pure over the field's decoded
     /// data, so precomputing them early is observationally identical).
     pub dropouts_cached: Option<(Vec<usize>, Vec<usize>, Vec<usize>)>,
+    /// `std_f32(data.rfhpf)` computed in the background during `process()` so
+    /// dropout detection does not pay its serial latency pass.
+    pub dropout_rf_std: Option<f64>,
     /// The raw (f32) downscaled luma.
     /// Downscaled interleaved audio (int16 values, or genuine 24-bit values
     /// in int32 for CVBS output).
@@ -557,6 +573,20 @@ fn median_f32(values: &mut [f32]) -> f32 {
     }
 }
 
+/// Median of a small slice without a heap allocation (the hsync porch and
+/// sync windows are tens of samples and run 266 times per field).
+#[inline]
+fn median_f32_small(values: &[f32]) -> f32 {
+    const STACK: usize = 512;
+    if values.len() <= STACK {
+        let mut buf = [0.0f32; STACK];
+        buf[..values.len()].copy_from_slice(values);
+        median_f32(&mut buf[..values.len()])
+    } else {
+        median_f32(&mut values.to_vec())
+    }
+}
+
 fn median_f64_(values: &mut [f64]) -> f64 {
     assert!(!values.is_empty());
     let mid = values.len() / 2;
@@ -597,6 +627,48 @@ fn line_freq_from_linelen_impl(spec: &DecoderSpec, linelen: usize) -> f64 {
 // ---------------------------------------------------------------------------
 // Field construction
 // ---------------------------------------------------------------------------
+
+fn line6_burst_state(level6: Option<f64>, median: f64) -> Option<bool> {
+    let level6 = level6?;
+    if median * 0.8 <= level6 && level6 <= median * 1.2 {
+        Some(true)
+    } else if level6 < median * 0.2 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn line6_burst_self_referenced(
+    level6: Option<f64>,
+    level5: Option<f64>,
+    median: f64,
+) -> Option<bool> {
+    let (Some(level6), Some(level5)) = (level6, level5) else {
+        return None;
+    };
+    if level6 <= 0.0 || level5 <= 0.0 {
+        return None;
+    }
+    if median * 0.8 <= level6 && level6 <= median * 1.2 {
+        return Some(true);
+    }
+    if level6 <= 2.0 * level5 && level6 < (level5 + median) / 2.0 && level6 < median * 0.8 {
+        return Some(false);
+    }
+    None
+}
+
+fn circular_mean_halfcycles(phases: &[f64]) -> f64 {
+    let mut re = 0.0f64;
+    let mut im = 0.0f64;
+    for &p in phases {
+        let a = std::f64::consts::PI * p;
+        re += a.cos();
+        im += a.sin();
+    }
+    (im.atan2(re) / std::f64::consts::PI).rem_euclid(2.0)
+}
 
 impl Field {
     pub fn new(
@@ -644,6 +716,8 @@ impl Field {
             pal_phase_adjust: [0.0; 4],
             field_phase_id: 1,
             phase_id_fallback: false,
+            phase_m4: None,
+            burst_phase: None,
             line0loc: None,
             trust_window: false,
             decoded_imtf_strength: 0.0,
@@ -652,7 +726,9 @@ impl Field {
             linecode: vec![None; 3],
             out_scale: 0.0,
             dspicture: Vec::new(),
+            dspicture_out: Vec::new(),
             dropouts_cached: None,
+            dropout_rf_std: None,
             dsaudio: Vec::new(),
             efmout: Vec::new(),
             lt: Timings::default(),
@@ -818,7 +894,10 @@ impl Field {
             Some(l) => self.usectooutpx(l),
             None => outlinelen,
         };
-        (_begin.round() as usize, (_begin + _length).round() as usize)
+        (
+            _begin.round_ties_even() as usize,
+            (_begin + _length).round_ties_even() as usize,
+        )
     }
 
     /// Port of `lineslice_tbc`: a slice of the TBC picture for (pre-TBC) line `l`.
@@ -834,7 +913,10 @@ impl Field {
             Some(l) => self.usectooutpx(l),
             None => outlinelen,
         };
-        (_begin.round() as usize, (_begin + _length).round() as usize)
+        (
+            _begin.round_ties_even() as usize,
+            (_begin + _length).round_ties_even() as usize,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -1344,7 +1426,7 @@ impl Field {
             let distfroml1 = ((state as f64 - 1.0) * self.spec.sys_num_pulses as f64) * 0.5;
 
             let dist = (firstloc - loc_presync) / self.inlinelen as f64;
-            let hdist = (dist * 2.0).round();
+            let hdist = (dist * 2.0).round_ties_even();
 
             let mut isfirstfield = (hdist % 2.0)
                 == if self.spec.sys_first_field_h[1] as f64 != 1.0 {
@@ -1496,7 +1578,7 @@ impl Field {
                     * self.spec.sys_field_lines
                         [if is_first_next.unwrap() { 0 } else { 1 }]
                         as f64;
-                line0loc_next = Some((vblank_next - fieldlen).round());
+                line0loc_next = Some((vblank_next - fieldlen).round_ties_even());
                 if line0loc_next.unwrap() < 0.0 {
                     self.sync_confidence = 10;
                 }
@@ -1691,13 +1773,13 @@ impl Field {
 
         for vp in &validpulses {
             let lineloc = (vp.start - line0loc) / meanlinelen;
-            let mut rlineloc = lineloc.round();
+            let mut rlineloc = lineloc.round_ties_even();
             let mut lineloc_distance = (lineloc - rlineloc).abs();
 
             if self.skipdetected {
                 let lineloc_end = linecount as f64
                     - ((lastlineloc.unwrap_or(line0loc) - vp.start) / meanlinelen);
-                let rlineloc_end = lineloc_end.round();
+                let rlineloc_end = lineloc_end.round_ties_even();
                 let lineloc_end_distance = (lineloc_end - rlineloc_end).abs();
 
                 if vp.state == 0 && rlineloc > 23.0 && lineloc_end_distance < lineloc_distance {
@@ -1815,7 +1897,6 @@ impl Field {
             Some(vblank_next) => vblank_next - (self.inlinelen as f64 * 8.0),
             None => f64::from(linelocs_filled[self.outlinecount - 7]),
         };
-
         (linelocs_filled, rv_err, Some(nextfield))
     }
 
@@ -1893,10 +1974,10 @@ impl Field {
                             // Python's nb_median (numba np.median) computes the
                             // median in f32 but returns float64; the average then
                             // happens in f64.
-                            let porch_level =
-                                f64::from(median_f32(&mut demod_05[porch_start..porch_end].to_vec()));
-                            let sync_level =
-                                f64::from(median_f32(&mut demod_05[sync_start..sync_end].to_vec()));
+                            let porch_slice = &demod_05[porch_start..porch_end];
+                            let sync_slice = &demod_05[sync_start..sync_end];
+                            let porch_level = f64::from(median_f32_small(porch_slice));
+                            let sync_level = f64::from(median_f32_small(sync_slice));
 
                             let zc2 = calczc(
                                 demod_05,
@@ -2169,6 +2250,73 @@ impl Field {
         Ok((interpolated_pixel_locs, wowfactors))
     }
 
+    /// Port of 8.0 `Field.image_cleaned_demod`: the demodulated video less
+    /// the PAL audio carriers' image beat, or None when the decode does not
+    /// carry the `demod_image` channel.
+    pub fn image_cleaned_demod(&self) -> Option<Vec<f32>> {
+        let image = &self.data.video.demod_image;
+        if image.is_empty() {
+            return None;
+        }
+        let demod = &self.data.video.demod;
+        Some(
+            demod
+                .iter()
+                .zip(image.iter())
+                .map(|(&d, &i)| d - i)
+                .collect(),
+        )
+    }
+
+    /// Port of 8.0 `Field.rf_tbc`: resample the raw input RF samples onto the
+    /// video line time-base with the cubic `dsp.scale` (int16, no clip).
+    pub fn rf_tbc(&self) -> Vec<i16> {
+        let fdata: Vec<f64> = self.data.input.iter().map(|&v| f64::from(v)).collect();
+        let linelen = self.inlinelen;
+        let delay = self.spec.delays.video_white;
+        let startline = if self.spec.sys.pal { 1 } else { self.lineoffset };
+        let linecount = self.linecount.unwrap_or(self.outlinecount);
+        let endline = startline + linecount;
+        let mut out: Vec<i16> = Vec::with_capacity(linecount.saturating_mul(linelen));
+        let scale_line = |begin: f64, end: f64| -> Vec<f64> {
+            let sfactor = (end - begin) / linelen as f64;
+            let mut o = vec![0.0f64; linelen];
+            for (i, slot) in o.iter_mut().enumerate() {
+                let coord = i as f64 * sfactor + begin;
+                let icoord = coord as i64;
+                let start = icoord - 1;
+                let x = coord - icoord as f64;
+                if start < 0 || start + 3 >= fdata.len() as i64 {
+                    continue;
+                }
+                let s = start as usize;
+                let p0 = fdata[s];
+                let p1 = fdata[s + 1];
+                let p2 = fdata[s + 2];
+                let p3 = fdata[s + 3];
+                *slot = p1
+                    + 0.5
+                        * x
+                        * (p2 - p0
+                            + x * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3
+                                + x * (3.0 * (p1 - p2) + p3 - p0)));
+            }
+            o
+        };
+        for l in startline..endline {
+            if l + 1 >= self.linelocs.len() {
+                break;
+            }
+            let begin = self.linelocs[l] - delay;
+            let end = self.linelocs[l + 1] - delay;
+            for v in scale_line(begin, end) {
+                let rounded = v.round_ties_even();
+                out.push(rounded as i16);
+            }
+        }
+        out
+    }
+
     /// Port of `Field.downscale` (video path only; analog audio is not yet
     /// ported). `final_=true` converts the luma to u16.
     /// Port of 8.0 `Field.efm_tbc`: resample the filtered EFM waveform onto
@@ -2271,12 +2419,22 @@ impl Field {
             }
         }
         let mut dsout = vec![0.0f32; linesout * outwidth];
+        let mut dsclean: Option<Vec<f32>> = None;
         let channel_data = match channel {
             0 => &self.data.video.demod,
             1 => &self.data.video.demod_raw,
             2 => &self.data.video.demod_05,
             3 => &self.data.video.demod_burst,
+            4 => &self.data.video.demod_image,
             _ => unreachable!(),
+        };
+        let image_data: Option<&[f32]> = if channel == 0
+            && final_
+            && !self.data.video.demod_image.is_empty()
+        {
+            Some(&self.data.video.demod_image)
+        } else {
+            None
         };
         if let Some(p) = std::env::var_os("LD_DUMP_SCALE_IN") {
             use std::io::Write;
@@ -2292,18 +2450,25 @@ impl Field {
             }
         }
         let t1 = std::time::Instant::now();
-        // Dropout detection is a pure function of this field's decoded data, so
-        // it runs on its own OS thread while the sinc rescale uses the whole
-        // rayon pool. `rayon::join` was the earlier shape, but both branches
-        // shared one pool: the detector stole ~2 ms of pool time from the
-        // gather for no wall-time gain (the detector's result isn't needed
-        // until `buildmetadata`, several stages later). One thread spawn per
-        // field is ~40 us — far cheaper than the pool time it frees.
+        // Dropout detection and the EFM slice are pure functions of this
+        // field's decoded data, so they run on their own OS threads while the
+        // sinc rescale uses the whole rayon pool. `rayon::join` was the
+        // earlier shape for dropouts, but both branches shared one pool: the
+        // detector stole ~2 ms of pool time from the gather for no wall-time
+        // gain. One thread spawn per job is ~40 us — far cheaper than the
+        // pool time it frees.
         let dod = self.spec.do_dod && std::env::var_os("LD_NO_DOD_PRE").is_none();
+        let linecount = self.linecount.unwrap_or(self.outlinecount);
+        let efm_bounds = if !self.spec.tbc_efm {
+            self.efm_slice_bounds()
+        } else {
+            None
+        };
+        let field_ref: &Field = self;
         let mut dropouts: Option<(Vec<usize>, Vec<usize>, Vec<usize>)> = None;
+        let mut efm_join: Option<(Vec<i16>, u64)> = None;
         std::thread::scope(|sc| {
             let dod_handle = if dod {
-                let field_ref: &Field = self;
                 // Inside the side pool: the detector's own par_chunks then use
                 // the side pool's threads (its `current_num_threads` stride),
                 // instead of stealing the global pool's workers from the sinc
@@ -2312,29 +2477,81 @@ impl Field {
             } else {
                 None
             };
-            scale_spline(
-                channel_data,
-                &mut dsout,
-                out_start,
-                &xq,
-                &pp,
-                sinc_lut(),
-                outwidth as f64,
-                self.spec.wow_level_adjust_smoothing,
-                15.0,
-            );
+            let efm_handle = if self.spec.tbc_efm || efm_bounds.is_some() {
+                Some(sc.spawn(move || {
+                    let te = std::time::Instant::now();
+                    let efm = if field_ref.spec.tbc_efm {
+                        field_ref.efm_tbc()
+                    } else if let Some((start, end)) = efm_bounds {
+                        // The driver already cut these exact bytes (same bounds, same
+                        // field) to run the speculative PLL on, so reuse them: a
+                        // re-slice would be identical anyway, and sharing the vector
+                        // is what ties the speculative result to this field's data.
+                        match efm_pre {
+                            Some(pre) => pre.to_vec(),
+                            None => field_ref.data.efm[start..end].to_vec(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    (efm, te.elapsed().as_nanos() as u64)
+                }))
+            } else {
+                None
+            };
+            if let Some(image) = image_data {
+                let mut clean = vec![0.0f32; dsout.len()];
+                scale_spline_pair(
+                    channel_data,
+                    image,
+                    &mut dsout,
+                    &mut clean,
+                    out_start,
+                    &xq,
+                    &pp,
+                    sinc_lut(),
+                    outwidth as f64,
+                    self.spec.wow_level_adjust_smoothing,
+                    15.0,
+                );
+                dsclean = Some(clean);
+            } else {
+                scale_spline(
+                    channel_data,
+                    &mut dsout,
+                    out_start,
+                    &xq,
+                    &pp,
+                    sinc_lut(),
+                    outwidth as f64,
+                    self.spec.wow_level_adjust_smoothing,
+                    15.0,
+                );
+            }
             if let Some(handle) = dod_handle {
                 dropouts = Some(handle.join().expect("dropout detection panicked"));
+            }
+            if let Some(handle) = efm_handle {
+                efm_join = Some(handle.join().expect("EFM slice panicked"));
             }
         });
         if dod {
             self.dropouts_cached = dropouts;
+        }
+        let mut t_efm = 0u64;
+        if let Some((efm, dur)) = efm_join {
+            self.efmout = efm;
+            t_efm = dur;
         }
         let t_sinc = t1.elapsed().as_nanos() as u64;
 
         let t2 = std::time::Instant::now();
         if final_ {
             self.dspicture = self.hz_to_output_array(&dsout);
+            match &dsclean {
+                Some(clean) => self.dspicture_out = self.hz_to_output_array(clean),
+                None => self.dspicture_out.clear(),
+            }
         }
 
         if let Some(p) = std::env::var_os("LD_DUMP_FIELDCHAIN") {
@@ -2406,7 +2623,6 @@ impl Field {
                 self.data.audio = audio2;
                 self.data.audio_f32 = f32q;
             }
-            let linecount = self.linecount.unwrap_or(self.outlinecount);
             let (dsaudio, _next) = crate::decode::audio::downscale_audio(
                 &self.spec,
                 &self.data.audio,
@@ -2419,119 +2635,115 @@ impl Field {
                 if self.spec.output_cvbs { 24 } else { 16 },
             );
             self.dsaudio = dsaudio;
-
         }
         let t_aud = t3.elapsed().as_nanos() as u64;
 
-        // EFM: slice the equalised signal between the first and last lines
-        // (or time-base-correct it onto the video line grid with --tbc_efm).
-        let t4 = std::time::Instant::now();
-        if self.spec.tbc_efm {
-            self.efmout = self.efm_tbc();
-        } else if let Some((start, end)) = self.efm_slice_bounds() {
-            let linecount = self.linecount.unwrap_or(self.outlinecount);
-                    if let Some(p) = std::env::var_os("LD_DUMP_LINELOCS_FULL") {
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&p)
-                        {
-                            for v in self.linelocs.iter() {
-                                let _ = writeln!(f, "{:.17}", v);
-                            }
-                        }
+        // EFM debug dumps (the slice itself was computed above, in parallel).
+        if let Some((start, end)) = efm_bounds {
+            if let Some(p) = std::env::var_os("LD_DUMP_LINELOCS_FULL") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&p)
+                {
+                    for v in self.linelocs.iter() {
+                        let _ = writeln!(f, "{:.17}", v);
                     }
-                if let Some(p) = std::env::var_os("LD_DUMP_LINELOCS") {
-                    use std::io::Write;
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&p)
-                    {
+                }
+            }
+            if let Some(p) = std::env::var_os("LD_DUMP_LINELOCS") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&p)
+                {
+                    let _ = writeln!(
+                        f,
+                        "{} {} {} {} {} {}",
+                        linecount,
+                        start,
+                        end,
+                        self.data.efm.len(),
+                        self.readloc,
+                        self.readloc
+                    );
+                }
+            }
+            if let Some(p) = std::env::var_os("LD_DUMP_EFMHEAD") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::File::create(&p) {
+                    let n = self.data.efm.len().min(200000);
+                    for v in &self.data.efm[..n] {
+                        let _ = writeln!(f, "{}", v);
+                    }
+                }
+            }
+            if let Some(p) = std::env::var_os("LD_DUMP_D05HEAD") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::File::create(&p) {
+                    let n = self.data.video.demod_05.len().min(200000);
+                    for v in &self.data.video.demod_05[..n] {
+                        let _ = writeln!(f, "{}", v);
+                    }
+                }
+            }
+            if let Some(p) = std::env::var_os("LD_DUMP_INPUTHEAD") {
+                use std::io::Write;
+                if self.readloc == 1341417600 {
+                    if let Ok(mut f) = std::fs::File::create(&p) {
                         let _ = writeln!(
                             f,
-                            "{} {} {} {} {} {}",
-                            linecount,
-                            start,
-                            end,
-                            self.data.efm.len(),
-                            self.readloc,
+                            "# startloc={} blockcut={} blockcut_end={} readloc={}",
+                            self.data.startloc,
+                            self.spec.blockcut,
+                            self.spec.blockcut_end,
                             self.readloc
                         );
-                    }
-                }
-                if let Some(p) = std::env::var_os("LD_DUMP_EFMHEAD") {
-                    use std::io::Write;
-                    if let Ok(mut f) = std::fs::File::create(&p) {
-                        let n = self.data.efm.len().min(200000);
-                        for v in &self.data.efm[..n] {
-                            let _ = writeln!(f, "{}", v);
-                        }
-                    }
-                }
-                if let Some(p) = std::env::var_os("LD_DUMP_D05HEAD") {
-                    use std::io::Write;
-                    if let Ok(mut f) = std::fs::File::create(&p) {
-                        let n = self.data.video.demod_05.len().min(200000);
-                        for v in &self.data.video.demod_05[..n] {
-                            let _ = writeln!(f, "{}", v);
-                        }
-                    }
-                }
-                if let Some(p) = std::env::var_os("LD_DUMP_INPUTHEAD") {
-                    use std::io::Write;
-                    if self.readloc == 1341417600 {
-                    if let Ok(mut f) = std::fs::File::create(&p) {
-                        let _ = writeln!(f, "# startloc={} blockcut={} blockcut_end={} readloc={}", self.data.startloc, self.spec.blockcut, self.spec.blockcut_end, self.readloc);
                         let n = self.data.input.len().min(200000);
                         for v in &self.data.input[..n] {
                             let _ = writeln!(f, "{}", v);
                         }
                     }
-                    }
                 }
-                if let Some(p) = std::env::var_os("LD_DUMP_DEMODHEAD") {
-                    use std::io::Write;
-                    if self.data.startloc == 1414799168 || self.data.startloc == 1417494688 {
-                        let mut fname = p.clone();
-                        fname.push(format!("_{}", self.data.startloc));
-                        if let Ok(mut f) = std::fs::File::create(&fname) {
-                            let _ = writeln!(f, "# startloc={} mtf_level={}", self.data.startloc, self.mtf_level);
-                            for v in &self.data.video.demod {
-                                let _ = writeln!(f, "{}", v);
-                            }
+            }
+            if let Some(p) = std::env::var_os("LD_DUMP_DEMODHEAD") {
+                use std::io::Write;
+                if self.data.startloc == 1414799168 || self.data.startloc == 1417494688 {
+                    let mut fname = p.clone();
+                    fname.push(format!("_{}", self.data.startloc));
+                    if let Ok(mut f) = std::fs::File::create(&fname) {
+                        let _ = writeln!(
+                            f,
+                            "# startloc={} mtf_level={}",
+                            self.data.startloc, self.mtf_level
+                        );
+                        for v in &self.data.video.demod {
+                            let _ = writeln!(f, "{}", v);
                         }
                     }
                 }
-                if let Some(p) = std::env::var_os("LD_DUMP_LL1") {
-                    use std::io::Write;
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&p)
-                    {
-                        let _ = writeln!(f, "# rl={} start={} end={}", self.readloc, start, end);
-                        for v in &self.linelocs {
-                            let _ = writeln!(f, "{:.6}", v);
-                        }
+            }
+            if let Some(p) = std::env::var_os("LD_DUMP_LL1") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&p)
+                {
+                    let _ = writeln!(f, "# rl={} start={} end={}", self.readloc, start, end);
+                    for v in &self.linelocs {
+                        let _ = writeln!(f, "{:.6}", v);
                     }
                 }
-            self.efmout = match efm_pre {
-                // The driver already cut these exact bytes (same bounds, same
-                // field) to run the speculative PLL on, so reuse them: a
-                // re-slice would be identical anyway, and sharing the vector
-                // is what ties the speculative result to this field's data.
-                Some(pre) => pre.to_vec(),
-                None => self.data.efm[start..end].to_vec(),
-            };
+            }
         }
-        let t_efm = t4.elapsed().as_nanos() as u64;
         if sub {
             eprintln!("SUBTIME wow={:.3} sinc={:.3} hz={:.3} aud={:.3} efm={:.3} ms", t_wow as f64 / 1e6, t_sinc as f64 / 1e6, t_hz as f64 / 1e6, t_aud as f64 / 1e6, t_efm as f64 / 1e6);
         }
 
-        Ok(dsout)
+        Ok(dsclean.unwrap_or(dsout))
     }
 
     // -----------------------------------------------------------------------
@@ -2539,6 +2751,15 @@ impl Field {
     // -----------------------------------------------------------------------
 
     pub fn get_burstlevel(&self, l: usize, linelocs: Option<&[f64]>) -> Option<f64> {
+        self.get_burstlevel_limited(l, linelocs, true)
+    }
+
+    fn get_burstlevel_limited(
+        &self,
+        l: usize,
+        linelocs: Option<&[f64]>,
+        limit: bool,
+    ) -> Option<f64> {
         let (start, end) = self.lineslice(l, Some(5.5), Some(2.4), linelocs, 0.0);
         if start >= end || end > self.data.video.demod.len() {
             return None;
@@ -2548,7 +2769,7 @@ impl Field {
         // then `rms` centres again; both centrings are load-bearing.
         let mean = mean_f32(burstarea);
         let centred: Vec<f32> = burstarea.iter().map(|&v| v - mean).collect();
-        let max_ire = if self.spec.sys.pal { Some(30.0) } else { None };
+        let max_ire = if limit && self.spec.sys.pal { Some(30.0) } else { None };
         if let Some(m) = max_ire {
             let limit = m * self.levels.hz_ire;
             // Python's max(): a NaN stands only in first place.
@@ -2718,15 +2939,20 @@ impl Field {
                 prev_phaseadjust = prev.phase_adjust_median;
             }
         }
-        let nlines = 266usize;
-        let mut measured = vec![false; nlines];
-        let mut rising = vec![false; nlines];
-        let mut adjs = vec![0.0f64; nlines];
+        let nlines = 266usize.min(linelocs.len());
+        // Every line's burst measurement is a pure read of the field data and
+        // uses the same constant `prev_phaseadjust`, so the lines run in
+        // parallel and are applied in line order afterwards (same result as
+        // the serial loop).
+        let per_line: Vec<(Option<bool>, f64)> = (0..nlines)
+            .into_par_iter()
+            .map(|l| self.compute_line_bursts(linelocs, l, prev_phaseadjust))
+            .collect();
+        let mut measured = vec![false; 266];
+        let mut rising = vec![false; 266];
+        let mut adjs = vec![0.0f64; 266];
         for l in 0..nlines {
-            if l >= linelocs.len() {
-                break;
-            }
-            let (r, p) = self.compute_line_bursts(linelocs, l, prev_phaseadjust);
+            let (r, p) = per_line[l];
             if let Some(r) = r {
                 measured[l] = true;
                 rising[l] = r;
@@ -2958,16 +3184,23 @@ impl Field {
     /// parity and the burst on line 6 (present on fields 2 and 3), then fields
     /// 5-8 told from 1-4 by the burst phase on lines 7, 11, 15, 19.
     fn determine_field_number(&mut self) -> i64 {
-        let bl6 = match self.get_burstlevel(6, None) {
-            Some(v) => v,
-            None => return self.following_field_number(),
+        self.phase_m4 = None;
+        self.burst_phase = None;
+        let hz_ire = self.levels.hz_ire;
+        let bl6 = self.get_burstlevel(6, None).map(|v| v / hz_ire);
+        let hasburst = match line6_burst_state(bl6, self.burstmedian) {
+            Some(b) => Some(b),
+            None => {
+                let level6 = self
+                    .get_burstlevel_limited(6, None, false)
+                    .map(|v| v / hz_ire);
+                let level5 = self
+                    .get_burstlevel_limited(5, None, false)
+                    .map(|v| v / hz_ire);
+                line6_burst_self_referenced(level6, level5, self.burstmedian)
+            }
         };
-        let bl6 = bl6 / self.levels.hz_ire;
-        let hasburst = if inrange(bl6, self.burstmedian * 0.8, self.burstmedian * 1.2) {
-            true
-        } else if bl6 < self.burstmedian * 0.2 {
-            false
-        } else {
+        let Some(hasburst) = hasburst else {
             return self.following_field_number();
         };
         let m4 = match (self.is_first_field(), hasburst) {
@@ -2981,13 +3214,23 @@ impl Field {
         let prev: [f64; 4] = self.prevfield.as_ref().map_or([0.0; 4], |p| p.pal_phase_adjust);
         let linelocs = self.linelocs.clone();
         let (mut rcount, mut count) = (0, 0);
+        let mut phases: Vec<f64> = Vec::with_capacity(4);
         for (k, &line) in lines.iter().enumerate() {
             let (rising, adj) = self.compute_line_bursts(&linelocs, line, prev[k]);
             self.pal_phase_adjust[k] = adj;
             if let Some(r) = rising {
                 rcount += usize::from(r);
                 count += 1;
+                phases.push(if r { 0.0 } else { 1.0 } + adj);
             }
+        }
+        if count > 0 {
+            self.phase_m4 = Some(m4);
+            let mut bp = circular_mean_halfcycles(&phases);
+            if m4 == 2 {
+                bp += 1.0;
+            }
+            self.burst_phase = Some(bp.rem_euclid(2.0));
         }
 
         if count == 0 || rcount * 2 == count {

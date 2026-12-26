@@ -44,6 +44,7 @@ struct Api {
     release_mem_object: unsafe extern "system" fn(Handle) -> ClInt,
     release_kernel: unsafe extern "system" fn(Handle) -> ClInt,
     release_command_queue: unsafe extern "system" fn(Handle) -> ClInt,
+    retain_command_queue: unsafe extern "system" fn(Handle) -> ClInt,
     set_kernel_arg: unsafe extern "system" fn(Handle, ClUint, usize, *const c_void) -> ClInt,
     enqueue_write_buffer: unsafe extern "system" fn(Handle, Handle, u32, usize, usize, *const c_void, ClUint, *const Handle, *mut Handle) -> ClInt,
     enqueue_read_buffer: unsafe extern "system" fn(Handle, Handle, u32, usize, usize, *mut c_void, ClUint, *const Handle, *mut Handle) -> ClInt,
@@ -87,6 +88,7 @@ impl Api {
         let release_mem_object = sym!("clReleaseMemObject");
         let release_kernel = sym!("clReleaseKernel");
         let release_command_queue = sym!("clReleaseCommandQueue");
+        let retain_command_queue = sym!("clRetainCommandQueue");
         let set_kernel_arg = sym!("clSetKernelArg");
         let enqueue_write_buffer = sym!("clEnqueueWriteBuffer");
         let enqueue_read_buffer = sym!("clEnqueueReadBuffer");
@@ -109,6 +111,7 @@ impl Api {
             release_mem_object,
             release_kernel,
             release_command_queue,
+            retain_command_queue,
             set_kernel_arg,
             enqueue_write_buffer,
             enqueue_read_buffer,
@@ -397,6 +400,13 @@ pub struct Queue {
 }
 
 unsafe impl Send for Queue {}
+
+impl Clone for Queue {
+    fn clone(&self) -> Self {
+        unsafe { (self.gpu.api.retain_command_queue)(self.handle) };
+        Queue { gpu: Arc::clone(&self.gpu), handle: self.handle }
+    }
+}
 
 impl Drop for Queue {
     fn drop(&mut self) {

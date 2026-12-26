@@ -1848,13 +1848,31 @@ pub struct DecoderSpec {
     pub(crate) mtf_offset: f64,
     pub(crate) mtf_readout: bool,
     pub(crate) mtf_servo: bool,
-    pub(crate) tolerant_speculation: bool,
-    pub(crate) exact_speculation: bool,
     pub(crate) demod_threads_only: bool,
     pub(crate) auto_deemp: bool,
     pub(crate) auto_chroma: bool,
     pub(crate) chroma_dg: bool,
     pub(crate) calibration_frames: u64,
+    /// VITS white-level servo (`--vits_white_level`).
+    pub(crate) vits_white_level: bool,
+    /// Full VITS metrics in the TBC metadata (`--verboseVITS`).
+    pub(crate) verbose_vits: bool,
+    /// AC3 RF mode: right analog audio carrier replaced by the AC3 carrier.
+    pub(crate) ac3: bool,
+    /// Write the intermediate `.tbc.ldf` output.
+    pub(crate) write_rf_tbc: bool,
+    /// Auto RF echo cancellation (stateful; forces serial demod).
+    pub(crate) rf_echo_auto: bool,
+    /// Manual RF echo taps, empty when manual echo is off.
+    pub(crate) rf_echo_taps: Vec<(f64, f64)>,
+    /// PAL LD-V4300D clock-spur subtract (resolved: PAL only).
+    pub(crate) pal_v4300d: bool,
+    /// NTSC analog audio-carrier canceller (resolved: NTSC only).
+    pub(crate) audio_carrier_cancel: bool,
+    /// PAL analog audio image canceller (resolved: PAL only).
+    pub(crate) pal_audio_image_cancel: bool,
+    /// Resolved MTF servo reference: `true` holds the PAL staircase at zero.
+    pub(crate) mtf_servo_staircase: bool,
     pub(crate) efm_demod: EfmDemodKind,
     pub(crate) efm_conf: EfmConfMode,
     pub(crate) efm_eq_taps: usize,
@@ -1882,12 +1900,9 @@ impl DecoderSpec {
     pub fn new(request: &DecodeRequest) -> Result<Self> {
         let sys = SysTable::of(request.system);
 
-        if request.mtf_servo_reference == Some(MtfServoReference::Staircase) {
-            bail!("--mtf_servo_reference staircase is not ported to ld-decode-rust");
-        }
-        if request.vits_white_level {
-            bail!("--vits_white_level is not ported to ld-decode-rust");
-        }
+        let mtf_servo_staircase = sys.pal
+            && request.mtf_servo_reference == Some(MtfServoReference::Staircase);
+        let auto_echo = request.rf_echo_cancel && request.rf_echo_taps.is_empty();
         let freq = request.inputfreq;
         let freq_half = freq / 2.0;
         let freq_hz = freq * 1e6;
@@ -1962,7 +1977,12 @@ impl DecoderSpec {
 
         let blocklen = BLOCKSIZE;
         let blockcut = 1024;
-        let (audio_lfreq, audio_rfreq) = sys.audio_freqs();
+        let (audio_lfreq, mut audio_rfreq) = sys.audio_freqs();
+        let ac3 = !sys.pal && request.ac3;
+        if ac3 {
+            // 8.0 `SysParams["audio_rfreq"] = SysParams["audio_rfreq_AC3"]`.
+            audio_rfreq = 2_880_000.0;
+        }
 
         let (filters, lpf_f64, femp_f64) = compute_filters(
             sys,
@@ -1980,6 +2000,7 @@ impl DecoderSpec {
             deemp,
             deemp_strength,
             request.ntsc_color_notch,
+            (audio_lfreq, audio_rfreq),
         )?;
         let blockcut_end = filters.block_cut_end();
         let blocksize = blocklen - blockcut - blockcut_end;
@@ -2047,13 +2068,22 @@ impl DecoderSpec {
             mtf_offset: request.mtf_offset,
             mtf_readout: sys.mtf_readout,
             mtf_servo: request.mtf_servo,
-            tolerant_speculation: request.tolerant_speculation,
-            exact_speculation: request.exact_speculation,
             demod_threads_only: request.demod_threads_only,
             auto_deemp: request.auto_deemp,
             auto_chroma: request.auto_chroma,
             chroma_dg: request.chroma_dg,
             calibration_frames: request.calibration_frames,
+            vits_white_level: request.vits_white_level,
+            verbose_vits: request.verbose_vits,
+            ac3,
+            write_rf_tbc: request.write_rf_tbc,
+            rf_echo_auto: auto_echo,
+            rf_echo_taps: request.rf_echo_taps.clone(),
+            pal_v4300d: sys.pal
+                && (request.v4300d_coherent_subtract || request.v4300d_notch_filter),
+            audio_carrier_cancel: !sys.pal && request.audio_carrier_cancel,
+            pal_audio_image_cancel: sys.pal && request.pal_audio_image_cancel,
+            mtf_servo_staircase,
             efm_demod: request.efm_demod,
             efm_conf: request.efm_conf,
             efm_eq_taps: request.efm_eq_taps,
@@ -2509,13 +2539,16 @@ fn pchip_slopes(x: &[f64], y: &[f64]) -> Vec<f64> {
 /// coefficient layout, PPoly Horner evaluation).
 fn pchip_eval(x: &[f64], y: &[f64], xq: &[f64], out: &mut [f64]) {
     let d = pchip_slopes(x, y);
-    let mut j = 0usize;
     let last = x.len() - 2;
     for (i, &xx) in xq.iter().enumerate() {
         if xx < x[0] || xx > x[x.len() - 1] {
             out[i] = f64::NAN;
             continue;
         }
+        // Queries are not sorted: `build_video_eq` evaluates the folded
+        // FFT frequency array (0..Nyquist..0), so locate the interval per
+        // query instead of keeping a monotonic cursor.
+        let mut j = 0usize;
         while j < last && xx >= x[j + 1] {
             j += 1;
         }
@@ -2786,6 +2819,7 @@ fn compute_filters(
     deemp: [f64; 2],
     deemp_strength: f64,
     ntsc_color_notch: bool,
+    audio_freqs: (f64, f64),
 ) -> Result<(Filters, Vec<Complex64>, Vec<Complex64>)> {
     let rfft_len = blocklen / 2 + 1;
 
@@ -2819,7 +2853,7 @@ fn compute_filters(
     }
 
     // Audio notch filters for the analog audio carriers.
-    let (audio_lfreq, audio_rfreq) = sys.audio_freqs();
+    let (audio_lfreq, audio_rfreq) = audio_freqs;
     let mut fcutpal: Option<Vec<Complex64>> = None;
     {
         let notch = |center: f64| -> Result<Vec<Complex64>> {
@@ -3335,7 +3369,16 @@ fn compute_delays(
     fakesignal[6000..6005].fill(0.0);
 
     let demodspec = DemodSpecRef::new(freq, freq_half, freq_hz, blocklen, filters, &levels);
-    let fakedecode = demod_block_cpu(&fakesignal, 0.0, &demodspec, false, None, 0, u64::MAX);
+    let fakedecode = demod_block_cpu(
+        &fakesignal,
+        0.0,
+        &demodspec,
+        false,
+        None,
+        0,
+        u64::MAX,
+        &crate::decode::DemodExtras::default(),
+    );
 
     let vdemod = &fakedecode.video.demod;
     let vdemod_raw = &fakedecode.video.demod_raw;

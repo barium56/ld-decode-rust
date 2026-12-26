@@ -12,6 +12,7 @@ use ld_decode::{CvbsSummary, CvbsWriter, DecoderMetadata, LumaOutput, Speculatio
 use rusqlite::{params, Connection};
 
 use crate::async_db::AsyncDbWriter;
+use crate::ldf_out::LdfWriter;
 
 struct TbcOutputs {
     /// The picture stream. Boxed so the CLI can point it at stdout (`outfile
@@ -44,6 +45,12 @@ pub struct DecodeWriter {
     start_time: Instant,
     first_field_write: Option<Instant>,
     last_field_write: Option<Instant>,
+    /// Deferred EFM demodulator (runs on the writer thread in field order).
+    efm_processor: Option<ld_decode::EfmProcessor>,
+    /// `--RF_TBC` `.tbc.ldf` encoder (both output modes).
+    rftbc: Option<LdfWriter>,
+    /// `--AC3` `.ac3sym` sidecar (both output modes).
+    ac3sym: Option<BufWriter<File>>,
 }
 
 impl DecodeWriter {
@@ -72,6 +79,9 @@ impl DecodeWriter {
             start_time: Instant::now(),
             first_field_write: None,
             last_field_write: None,
+            efm_processor: None,
+            rftbc: None,
+            ac3sym: None,
         })
     }
 
@@ -83,7 +93,25 @@ impl DecodeWriter {
             start_time: Instant::now(),
             first_field_write: None,
             last_field_write: None,
+            efm_processor: None,
+            rftbc: None,
+            ac3sym: None,
         })
+    }
+
+    pub fn with_efm_processor(mut self, processor: Option<ld_decode::EfmProcessor>) -> Self {
+        self.efm_processor = processor;
+        self
+    }
+
+    pub fn with_ldf_outputs(
+        mut self,
+        rftbc: Option<LdfWriter>,
+        ac3sym: Option<BufWriter<File>>,
+    ) -> Self {
+        self.rftbc = rftbc;
+        self.ac3sym = ac3sym;
+        self
     }
 
     /// Queue `speculation_log` rows logged while decoding the current field
@@ -107,16 +135,57 @@ impl DecodeWriter {
         // field_id for the database is the 0-based index of this field among
         // those written (the reference's `fields_written`, pre-increment).
         let field_id = self.field_count;
+        let tbc = matches!(self.mode, WriterMode::Tbc(_));
+        let mut computed_efm: Option<Vec<i8>> = None;
+        let mut corrected: Option<Vec<u16>> = None;
+        if tbc {
+            if let (Some(dg), LumaOutput::Encoded(values)) = (field.chroma_dg_output, field.luma())
+            {
+                if let Some(ep) = self.efm_processor.as_mut() {
+                    // The EFM demodulator and the chroma-DG correction are
+                    // independent; run them concurrently and join before any
+                    // output is written.
+                    let (efm, corr) = std::thread::scope(|sc| {
+                        let h = sc.spawn(move || dg.apply(values));
+                        let efm = ep.process(&field.efm_raw);
+                        (efm, h.join().expect("chroma DG thread panicked"))
+                    });
+                    computed_efm = Some(efm);
+                    corrected = Some(corr);
+                } else {
+                    corrected = Some(dg.apply(values));
+                }
+            } else if let Some(ep) = self.efm_processor.as_mut() {
+                computed_efm = Some(ep.process(&field.efm_raw));
+            }
+        } else if let Some(ep) = self.efm_processor.as_mut() {
+            computed_efm = Some(ep.process(&field.efm_raw));
+        }
+        let deferred_info = computed_efm.as_ref().map(|efm| {
+            let mut info = field.info.clone();
+            info.audio_samples = field.audio.len() / 2;
+            info.efm_t_values = efm.len();
+            info
+        });
+        let info = deferred_info.as_ref().unwrap_or(&field.info);
+        let efm_slice: &[i8] = computed_efm.as_deref().unwrap_or(&field.efm);
         match &mut self.mode {
             WriterMode::Tbc(t) => {
                 if let (Some(db), Some(metadata)) = (&t.db, metadata) {
-                    db.write_field(&field.info, metadata, field_id);
+                    db.write_field(info, metadata, field_id);
                 }
 
-                let luma = field.luma();
-                match luma {
-                    LumaOutput::Encoded(values) => write_u16_le(&mut t.outfile_video, values)?,
-                    LumaOutput::Raw(values) => write_f32_slice(&mut t.outfile_video, values)?,
+                if let Some(corr) = corrected.as_deref() {
+                    write_u16_le(&mut t.outfile_video, corr)?;
+                } else {
+                    match field.luma() {
+                        LumaOutput::Encoded(values) => {
+                            write_u16_le(&mut t.outfile_video, values)?;
+                        }
+                        LumaOutput::Raw(values) => {
+                            write_f32_slice(&mut t.outfile_video, values)?;
+                        }
+                    }
                 }
 
                 if let Some(audio_file) = t.outfile_audio.as_mut() {
@@ -125,12 +194,12 @@ impl DecodeWriter {
                     }
                 }
                 if let Some(efm_file) = t.outfile_efm.as_mut() {
-                    if !field.efm.is_empty() {
+                    if !efm_slice.is_empty() {
                         // Reuse the scratch buffer across fields (saves a ~15KB
                         // alloc+copy per field on the serial write path).
                         t.efm_bytes.clear();
-                        t.efm_bytes.reserve(field.efm.len());
-                        for v in &field.efm {
+                        t.efm_bytes.reserve(efm_slice.len());
+                        for v in efm_slice {
                             t.efm_bytes.push(*v as u8);
                         }
                         efm_file.write_all(&t.efm_bytes)?;
@@ -143,7 +212,15 @@ impl DecodeWriter {
                     .as_ref()
                     .context("CVBS writer received a field without CVBS data")?;
                 c.writer
-                    .push_field(&field.info, cvbs.clone(), &field.efm, &field.audio)?;
+                    .push_field(info, cvbs.clone(), efm_slice, &field.audio)?;
+            }
+        }
+        if let Some(rftbc) = self.rftbc.as_mut() {
+            rftbc.write_samples(&field.rf_tbc)?;
+        }
+        if let Some(ac3sym) = self.ac3sym.as_mut() {
+            if !field.ac3_symbols.is_empty() {
+                ac3sym.write_all(&field.ac3_symbols)?;
             }
         }
         if let Some(pre_efm_file) = self.outfile_pre_efm.as_mut() {
@@ -177,6 +254,13 @@ impl DecodeWriter {
         efm_tail: &[i8],
         capture_notes: Option<String>,
     ) -> Result<()> {
+        let owned_tail: Vec<i8>;
+        let efm_tail: &[i8] = if let Some(p) = self.efm_processor.as_mut() {
+            owned_tail = p.flush();
+            &owned_tail
+        } else {
+            efm_tail
+        };
         match &mut self.mode {
             WriterMode::Tbc(t) => {
                 // Reference `_close_outputs`: the timing demodulator's pending tail lands
@@ -216,6 +300,12 @@ impl DecodeWriter {
                     &summary,
                 )?;
             }
+        }
+        if let Some(mut w) = self.rftbc.take() {
+            w.finish();
+        }
+        if let Some(mut a) = self.ac3sym.take() {
+            a.flush()?;
         }
         if let Some(pe) = self.outfile_pre_efm.as_mut() {
             pe.flush()?;
@@ -380,16 +470,23 @@ fn open_sidecar(path: &str) -> Result<Connection> {
     Ok(con)
 }
 
+/// Write the three CVBS SQLite sidecars. Like the reference (`executescript`,
+/// then the inserts, then one `commit()`), the schema runs in autocommit and
+/// every row insert of a sidecar goes into one transaction. Per-row autocommit
+/// inserts let large tables (`.dropouts.meta`) dirty the header page many
+/// times, which changes the file change counter and breaks byte parity with
+/// the reference database.
 fn write_cvbs_sidecars(base: &str, s: &CvbsSummary) -> Result<()> {
     let meta_path = format!("{base}.meta");
-    let con = open_sidecar(&meta_path)?;
+    let mut con = open_sidecar(&meta_path)?;
     con.execute_batch(CVBS_META_SCHEMA)?;
     let frames: Option<i64> = if s.frames_written > 0 {
         Some(s.frames_written as i64)
     } else {
         None
     };
-    con.execute(
+    let tx = con.transaction()?;
+    tx.execute(
         "INSERT INTO cvbs_file (
                preset, sample_encoding_preset, signal_state_preset,
                sequence_continuous, signal_type, decoder, git_branch,
@@ -412,38 +509,45 @@ fn write_cvbs_sidecars(base: &str, s: &CvbsSummary) -> Result<()> {
         ],
     )?;
     if s.audio_present {
-        con.execute(
+        tx.execute(
             "INSERT INTO audio_channel_pair (channel_pair, description) VALUES (0, ?1)",
             params!["Analogue stereo"],
         )?;
     }
+    tx.commit()?;
     con.close().ok();
 
     if !s.dropout_rows.is_empty() {
         let path = format!("{base}.dropouts.meta");
-        let con = open_sidecar(&path)?;
+        let mut con = open_sidecar(&path)?;
         con.execute_batch(DROPOUTS_META_SCHEMA)?;
-        let mut stmt = con.prepare(
-            "INSERT OR IGNORE INTO dropout_run (cvbs_file_id, frame_id, sample_start, sample_count, severity) VALUES (1, ?1, ?2, ?3, ?4)",
-        )?;
-        for &(frame_id, start, count, sev) in &s.dropout_rows {
-            stmt.execute(params![frame_id, start, count, sev])?;
+        let tx = con.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO dropout_run (cvbs_file_id, frame_id, sample_start, sample_count, severity) VALUES (1, ?1, ?2, ?3, ?4)",
+            )?;
+            for &(frame_id, start, count, sev) in &s.dropout_rows {
+                stmt.execute(params![frame_id, start, count, sev])?;
+            }
         }
-        drop(stmt);
+        tx.commit()?;
         con.close().ok();
     }
 
     if s.efm_written {
         let path = format!("{base}.efm.meta");
-        let con = open_sidecar(&path)?;
+        let mut con = open_sidecar(&path)?;
         con.execute_batch(EFM_META_SCHEMA)?;
-        let mut stmt = con.prepare(
-            "INSERT INTO efm_frame (cvbs_file_id, frame_id, t_value_offset, t_value_count) VALUES (1, ?1, ?2, ?3)",
-        )?;
-        for &(frame_id, offset, count) in &s.efm_index {
-            stmt.execute(params![frame_id, offset, count])?;
+        let tx = con.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO efm_frame (cvbs_file_id, frame_id, t_value_offset, t_value_count) VALUES (1, ?1, ?2, ?3)",
+            )?;
+            for &(frame_id, offset, count) in &s.efm_index {
+                stmt.execute(params![frame_id, offset, count])?;
+            }
         }
-        drop(stmt);
+        tx.commit()?;
         con.close().ok();
     }
     Ok(())

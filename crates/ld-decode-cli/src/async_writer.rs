@@ -6,19 +6,42 @@
 //! back-pressure instead of growing memory unboundedly; the close needs the
 //! final metadata, so `close` carries it and `finish` reports errors that
 //! happened on the thread.
+//!
+//! The per-field chroma-DG picture correction (a pair of full-field FFTs) is
+//! independent across fields, so a small worker pool runs it ahead of the
+//! ordered writer; results are still written strictly in field order.
 
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::collections::VecDeque;
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::Result;
 
-use ld_decode::{DecoderMetadata, SpeculationRow};
+use ld_decode::{ChromaDgOutput, DecoderMetadata, LumaOutput, SpeculationRow, WriteableField};
 
 use crate::writer::DecodeWriter;
 
 enum Cmd {
     Write(Box<ld_decode::WriteableField>, Option<DecoderMetadata>),
+    Speculation(Vec<SpeculationRow>),
+    Close(Option<DecoderMetadata>, Vec<i8>, Option<String>),
+}
+
+struct DgJob {
+    values: Arc<Vec<u16>>,
+    dg: ChromaDgOutput,
+    done: Sender<Vec<u16>>,
+}
+
+struct FieldItem {
+    field: Box<WriteableField>,
+    metadata: Option<DecoderMetadata>,
+    pending: Option<Receiver<Vec<u16>>>,
+}
+
+enum Item {
+    Field(FieldItem),
     Speculation(Vec<SpeculationRow>),
     Close(Option<DecoderMetadata>, Vec<i8>, Option<String>),
 }
@@ -40,32 +63,146 @@ impl AsyncDecodeWriter {
         let (tx, rx): (SyncSender<Cmd>, Receiver<Cmd>) = sync_channel(BOUND);
         let err = Arc::new(Mutex::new(None::<String>));
         let err_thread = Arc::clone(&err);
+        let workers: usize = 2;
+        let pool: Vec<Sender<DgJob>> = (0..workers)
+            .map(|i| {
+                let (job_tx, job_rx) = channel::<DgJob>();
+                std::thread::Builder::new()
+                    .name(format!("dg-worker{i}"))
+                    .spawn(move || {
+                        while let Ok(job) = job_rx.recv() {
+                            let out = job.dg.apply(&job.values);
+                            let _ = job.done.send(out);
+                        }
+                    })
+                    .expect("failed to spawn chroma DG worker");
+                job_tx
+            })
+            .collect();
         let handle = std::thread::Builder::new()
             .name("writer".into())
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
-                while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        Cmd::Write(field, metadata) => {
-                            if let Err(e) = writer.write_writeable(&field, metadata.as_ref()) {
-                                // Stop consuming: whatever broke the output
-                                // (closed pipe, full disk) will break every
-                                // later field too, so let the decode abort
-                                // instead of running on with no output.
-                                tracing::error!("writer thread: {e:#}");
-                                *err_thread.lock().unwrap() = Some(format!("{e:#}"));
+                let mut pending: VecDeque<Item> = VecDeque::new();
+                let mut next_worker = 0usize;
+                let cap = BOUND + pool.len();
+                let mut push = |cmd: Cmd, pending: &mut VecDeque<Item>| match cmd {
+                    Cmd::Write(mut field, metadata) => {
+                        let mut pending_rx = None;
+                        if let (Some(dg), LumaOutput::Encoded(values)) =
+                            (field.chroma_dg_output, field.luma())
+                        {
+                            if !pool.is_empty() {
+                                let (done_tx, done_rx) = channel::<Vec<u16>>();
+                                let job = DgJob {
+                                    values: Arc::clone(values),
+                                    dg,
+                                    done: done_tx,
+                                };
+                                let w = next_worker % pool.len();
+                                next_worker += 1;
+                                let _ = pool[w].send(job);
+                                field.chroma_dg_output = None;
+                                pending_rx = Some(done_rx);
+                            }
+                        }
+                        pending.push_back(Item::Field(FieldItem {
+                            field,
+                            metadata,
+                            pending: pending_rx,
+                        }));
+                    }
+                    Cmd::Speculation(rows) => pending.push_back(Item::Speculation(rows)),
+                    Cmd::Close(metadata, efm_tail, capture_notes) => {
+                        pending.push_back(Item::Close(metadata, efm_tail, capture_notes));
+                    }
+                };
+                let mut disconnected = false;
+                loop {
+                    while pending.len() < cap {
+                        match rx.try_recv() {
+                            Ok(cmd) => push(cmd, &mut pending),
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                disconnected = true;
                                 break;
                             }
                         }
-                        Cmd::Speculation(rows) => {
-                            writer.write_speculation(&rows);
-                        }
-                        Cmd::Close(metadata, efm_tail, capture_notes) => {
-                            // Closing command: flush and finish the database, then stop.
-                            if let Err(e) = writer.close(metadata, &efm_tail, capture_notes) {
-                                tracing::error!("writer close: {e:#}");
+                    }
+                    // Write every ready item at the head, in order.
+                    loop {
+                        let ready = match pending.front_mut() {
+                            None => break,
+                            Some(Item::Speculation(_)) | Some(Item::Close(..)) => true,
+                            Some(Item::Field(item)) => {
+                                if let Some(res_rx) = &item.pending {
+                                    match res_rx.try_recv() {
+                                        Ok(values) => {
+                                            item.field.luma =
+                                                LumaOutput::Encoded(Arc::new(values));
+                                            item.pending = None;
+                                            true
+                                        }
+                                        Err(TryRecvError::Empty) => false,
+                                        Err(TryRecvError::Disconnected) => {
+                                            item.pending = None;
+                                            true
+                                        }
+                                    }
+                                } else {
+                                    true
+                                }
                             }
+                        };
+                        if !ready {
                             break;
+                        }
+                        match pending.pop_front().unwrap() {
+                            Item::Speculation(rows) => writer.write_speculation(&rows),
+                            Item::Close(metadata, efm_tail, capture_notes) => {
+                                if let Err(e) =
+                                    writer.close(metadata, &efm_tail, capture_notes)
+                                {
+                                    tracing::error!("writer close: {e:#}");
+                                }
+                                return;
+                            }
+                            Item::Field(item) => {
+                                if let Err(e) =
+                                    writer.write_writeable(&item.field, item.metadata.as_ref())
+                                {
+                                    // Stop consuming: whatever broke the output
+                                    // (closed pipe, full disk) will break every
+                                    // later field too, so let the decode abort
+                                    // instead of running on with no output.
+                                    tracing::error!("writer thread: {e:#}");
+                                    *err_thread.lock().unwrap() = Some(format!("{e:#}"));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    match pending.front_mut() {
+                        None => {
+                            if disconnected {
+                                break;
+                            }
+                            match rx.recv() {
+                                Ok(cmd) => push(cmd, &mut pending),
+                                Err(_) => break,
+                            }
+                        }
+                        Some(Item::Field(item)) if item.pending.is_some() => {
+                            // The next field must be written before any later
+                            // one; wait for its correction to finish.
+                            let res_rx = item.pending.take().unwrap();
+                            if let Ok(values) = res_rx.recv() {
+                                item.field.luma = LumaOutput::Encoded(Arc::new(values));
+                            }
+                        }
+                        Some(_) => {
+                            // A non-field item at the head is always ready and
+                            // was handled above.
                         }
                     }
                 }
