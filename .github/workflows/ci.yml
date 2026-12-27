@@ -11,7 +11,12 @@ name: CI
 # The real end-to-end gate is b3sum 4/4 against the `F:\DdD` references, which
 # needs the capture files and hours of runtime; it stays a local, manual check.
 # What CI can gate is everything below that: build, the hermetic scipy/numpy
-# fidelity tests, and a full CLI run through every output writer.
+# fidelity tests, a full CLI run through every output writer, and on Linux the
+# functional and VITS conformance lanes ported from the 8.0 reference CI
+# (`.github/scripts/functional.sh`, `.github/scripts/vits.sh` and the analysis
+# verifiers they call, copied from the reference into `analysis/`). Both lanes
+# checkout the pinned happycube/ld-decode-testdata-ci tree, the same capture
+# set the reference workflows use.
 #
 # Do not set RUSTFLAGS in these workflows: an env RUSTFLAGS replaces
 # `.cargo/config.toml`'s `target-cpu=x86-64-v3`, which is part of the verified
@@ -210,3 +215,139 @@ jobs:
           name: ld-decode-linux-x86_64
           path: target/release/ld-decode
           if-no-files-found: error
+
+  functional:
+    name: Functional tests (linux x86_64)
+    # Reference lane: cmake/ctest `-LE vits` (decode contracts, CVBS/VITS
+    # verification, EFM quality, calibrated decode, raw input formats, AC3).
+    needs: linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Checkout testdata
+        # Pinned to the commit the 8.0 reference's testdata submodule uses.
+        uses: actions/checkout@v6
+        with:
+          repository: happycube/ld-decode-testdata-ci
+          ref: 8013c1a3988fd1cc328ca44d7245fd478e35fa6e
+          path: testdata
+          fetch-depth: 1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-10-29
+
+      - name: Install C++ toolchain and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang ffmpeg
+          clang++ --version | head -1
+          ffmpeg -version | head -1
+
+      - name: Install Python (for the analysis verifiers)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build release
+        run: cargo build --release --workspace
+
+      - name: Install analysis Python dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$(bash .github/scripts/scipy_venv.sh)"
+          echo "PY=$PY" >> "$GITHUB_ENV"
+
+      - name: Run functional tests
+        shell: bash
+        run: bash .github/scripts/functional.sh target/release/ld-decode testdata build/testout "$PY"
+
+  vits-conformance:
+    name: VITS conformance (linux x86_64)
+    # Reference lane: cmake/ctest `-L vits` (radius sweep, whole captures,
+    # EFM gates, calibrated decodes). A separate job from functional because
+    # its output is a measurement table, not a log.
+    needs: linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Checkout testdata
+        uses: actions/checkout@v6
+        with:
+          repository: happycube/ld-decode-testdata-ci
+          ref: 8013c1a3988fd1cc328ca44d7245fd478e35fa6e
+          path: testdata
+          fetch-depth: 1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-10-29
+
+      - name: Install C++ toolchain and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang ffmpeg
+          clang++ --version | head -1
+          ffmpeg -version | head -1
+
+      - name: Install Python (for the analysis verifiers)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build release
+        run: cargo build --release --workspace
+
+      - name: Install analysis Python dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$(bash .github/scripts/scipy_venv.sh)"
+          echo "PY=$PY" >> "$GITHUB_ENV"
+
+      - name: Run the VITS conformance sweep
+        shell: bash
+        run: bash .github/scripts/vits.sh target/release/ld-decode testdata build/testout "$PY"
+
+      # Written whether the sweep passed or failed: a red run is exactly when
+      # the measured values and the bands they missed are wanted.
+      - name: Summarise the measurements
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          reports=(build/testout/*.conformance.json)
+          if [ ${#reports[@]} -eq 0 ]; then
+            echo "No VITS conformance reports were produced." \
+              >> "$GITHUB_STEP_SUMMARY"
+          else
+            "$PY" analysis/vits_summary.py "${reports[@]}" \
+              --output "$GITHUB_STEP_SUMMARY"
+          fi
+          # The calibrated decodes (--calibration_frames 10) report under the
+          # same capture names, so they get a summary of their own.
+          calibrated=(build/testout/calibrated/*.conformance.json)
+          if [ ${#calibrated[@]} -gt 0 ]; then
+            "$PY" analysis/vits_summary.py "${calibrated[@]}" \
+              --output "$GITHUB_STEP_SUMMARY" \
+              --title "VITS conformance, calibrated (--calibration_frames 10)"
+          fi
+
+      - name: Upload the conformance reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: vits-conformance-reports
+          path: |
+            build/testout/*.conformance.json
+            build/testout/calibrated/*.conformance.json
+          if-no-files-found: warn

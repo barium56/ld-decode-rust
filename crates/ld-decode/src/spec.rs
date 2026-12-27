@@ -2309,17 +2309,21 @@ impl DecoderSpec {
         for i in 0..n {
             pulse[i] = 0.5 * (1.0 - numpy_cos(TAU * i as f64 / n as f64));
         }
-        let spec: Vec<Complex64> = crate::ffi_ducc::fft(&pulse
-            .iter()
-            .map(|&v| Complex64::new(v, 0.0))
-            .collect::<Vec<_>>());
+        // numpy's np.fft.fft/ifft rounding, not ducc0's: the last-bit gain
+        // difference moves the MTF servo's adopted level (see numpy_fft).
+        let spec: Vec<Complex64> = crate::optimized::numpy_fft::fft(
+            &pulse
+                .iter()
+                .map(|&v| Complex64::new(v, 0.0))
+                .collect::<Vec<_>>(),
+        );
         let exponent = Complex64::new(key, 0.0);
         let prod: Vec<Complex64> = spec
             .iter()
             .zip(&self.filters.finverse_mtf_base)
             .map(|(&s, &b)| np_cmul(s, np_cpow(b, exponent)))
             .collect();
-        let out = crate::ffi_ducc::ifft(&prod);
+        let out = crate::optimized::numpy_fft::ifft(&prod);
         let mx = out.iter().map(|c| c.re).fold(f64::NEG_INFINITY, f64::max);
         mx / pulse.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
     }
@@ -2336,13 +2340,15 @@ impl DecoderSpec {
         for i in 0..n {
             pulse[i] = 0.5 * (1.0 - numpy_cos(TAU * i as f64 / n as f64));
         }
-        let spec = crate::ffi_ducc::fft(&pulse
-            .iter()
-            .map(|&v| Complex64::new(v, 0.0))
-            .collect::<Vec<_>>());
+        let spec = crate::optimized::numpy_fft::fft(
+            &pulse
+                .iter()
+                .map(|&v| Complex64::new(v, 0.0))
+                .collect::<Vec<_>>(),
+        );
         let feq = build_video_eq(Some(points), self.freq_hz, self.blocklen, self.freq_hz_half);
         let prod: Vec<Complex64> = spec.iter().zip(&feq).map(|(&s, &e)| np_cmul(s, e)).collect();
-        let out = crate::ffi_ducc::ifft(&prod);
+        let out = crate::optimized::numpy_fft::ifft(&prod);
         let mx = out.iter().map(|c| c.re).fold(f64::NEG_INFINITY, f64::max);
         mx / pulse.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
     }
@@ -3442,6 +3448,25 @@ fn ifft_real(data: &[Complex64], blocklen: usize) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both 2T peak-gain helpers run numpy's `np.fft.fft`/`ifft`; these PAL
+    /// bit patterns were captured from Python 8.0.0 (numpy 2.5.5) and pin
+    /// the last bits of each helper.
+    #[test]
+    fn two_t_peak_gains_match_numpy_fft_bits() {
+        let mut req = crate::request::DecodeRequest::default();
+        req.system = crate::request::ColorSystem::Pal;
+        let spec = DecoderSpec::new(&req).unwrap();
+        let pts = [(1_000_000.0, 0.0), (2_000_000.0, 0.84)];
+        assert_eq!(
+            spec.video_eq_2t_peak_gain(Some(&pts)).to_bits(),
+            0x3ff0550e0554d6dd
+        );
+        assert_eq!(
+            spec.inverse_mtf_2t_peak_gain(0.354756).to_bits(),
+            0x3ff02e6549d3e9da
+        );
+    }
 
     fn spec_at(mhz: f64) -> Result<DecoderSpec> {
         let mut request = crate::request::DecodeRequest::default();

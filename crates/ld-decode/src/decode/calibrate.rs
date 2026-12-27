@@ -301,13 +301,11 @@ fn np_interp_scalar(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
     if x >= xp[xp.len() - 1] {
         return fp[fp.len() - 1];
     }
-    for i in 1..xp.len() {
-        if x <= xp[i] {
-            let t = (x - xp[i - 1]) / (xp[i] - xp[i - 1]);
-            return fp[i - 1] + t * (fp[i] - fp[i - 1]);
-        }
-    }
-    fp[fp.len() - 1]
+    let j = xp.partition_point(|&v| v <= x) - 1;
+    let (x0, x1) = (xp[j], xp[j + 1]);
+    let (f0, f1) = (fp[j], fp[j + 1]);
+    let slope = (f1 - f0) / (x1 - x0);
+    slope * (x - x0) + f0
 }
 
 /// Per-field VITS servo measures (2T ratio and multiburst), pure over the

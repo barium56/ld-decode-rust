@@ -57,7 +57,7 @@ pub fn infer_format(path: &str) -> Result<SampleFormat> {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "s16" => Ok(SampleFormat::S16Le),
+        "s16" | "raw" => Ok(SampleFormat::S16Le),
         "r16" | "u16" => Ok(SampleFormat::U16Le),
         "rf" => Ok(SampleFormat::F32Le),
         "r8" | "u8" => Ok(SampleFormat::U8Le),
@@ -640,11 +640,11 @@ impl SampleSource for PackedSource {
 
     fn seek_samples(&mut self, sample: u64) -> Result<()> {
         self.pending.clear();
-        let byte_target = sample
+        let group = sample / self.samples_per_group as u64;
+        let offset = (sample % self.samples_per_group as u64) as usize;
+        let start = group
             .checked_mul(self.group_bytes as u64)
             .context("seek offset too large")?;
-        let start = byte_target / self.samples_per_group as u64;
-        let offset = (byte_target % self.samples_per_group as u64) as usize;
         self.file.seek(SeekFrom::Start(start))?;
         if offset != 0 {
             // Read the group and keep the tail so the next read continues
@@ -727,6 +727,9 @@ struct LdfSource {
     flac: FlacReader<PacketStream>,
     block: Vec<i32>,
     block_pos: usize,
+    /// FLAC marker + metadata blocks, replayed before a seek's target page.
+    meta: Vec<u8>,
+    eof: bool,
 }
 
 /// Presents Ogg packet payloads as one continuous byte stream, dropping the
@@ -737,6 +740,11 @@ struct PacketStream {
     current: Vec<u8>,
     pos: usize,
     skip: usize,
+    /// FLAC metadata bytes replayed before the Ogg packets after a seek.
+    prefix: Vec<u8>,
+    prefix_pos: usize,
+    /// After a seek: drop leading metadata packets until a FLAC frame starts.
+    skip_to_audio: bool,
 }
 
 impl PacketStream {
@@ -749,16 +757,63 @@ impl PacketStream {
             current: Vec::new(),
             pos: 0,
             skip: 9,
+            prefix: Vec::new(),
+            prefix_pos: 0,
+            skip_to_audio: false,
         })
+    }
+
+    /// Open a packet stream at the Ogg page boundary that `ogg::PacketReader`
+    /// finds for sample `sample`, replaying `meta` (the FLAC stream marker and
+    /// metadata blocks) before the pages so claxon can parse the stream.
+    /// Returns `None` when `sample` is past the end of the stream.
+    fn seek_to_page(path: &str, meta: &[u8], sample: u64) -> Result<Option<Self>> {
+        let file = File::open(path).with_context(|| format!("reopening {path} for seek"))?;
+        let mut ogg = ogg::PacketReader::new(BufReader::new(file));
+        let found = ogg
+            .seek_absgp(None, sample)
+            .map_err(|e| anyhow::anyhow!("seeking {path}: {e}"))?;
+        if !found {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            ogg,
+            current: Vec::new(),
+            pos: 0,
+            skip: 0,
+            prefix: meta.to_vec(),
+            prefix_pos: 0,
+            skip_to_audio: true,
+        }))
     }
 }
 
 impl Read for PacketStream {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.prefix_pos < self.prefix.len() {
+            let n = out.len().min(self.prefix.len() - self.prefix_pos);
+            out[..n].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + n]);
+            self.prefix_pos += n;
+            return Ok(n);
+        }
         loop {
             if self.pos >= self.current.len() {
                 match self.ogg.read_packet() {
                     Ok(Some(pkt)) => {
+                        if self.skip_to_audio {
+                            // A page-boundary seek can land on a FLAC metadata
+                            // packet (e.g. the comment header before the first
+                            // audio page); skip it until a frame sync appears.
+                            let is_frame = pkt.data.len() >= 2
+                                && pkt.data[0] == 0xFF
+                                && (pkt.data[1] & 0xFE) == 0xF8;
+                            if !is_frame {
+                                self.current.clear();
+                                self.pos = 0;
+                                continue;
+                            }
+                            self.skip_to_audio = false;
+                        }
                         self.current = pkt.data;
                         self.pos = 0;
                     }
@@ -789,8 +844,47 @@ impl Read for PacketStream {
     }
 }
 
+/// Read the FLAC stream marker and all metadata blocks (STREAMINFO, comment,
+/// ...) from a fresh packet stream. A seek replays these bytes before the
+/// packets from the target page, because the Ogg-FLAC metadata lives only in
+/// the first pages of the file.
+fn read_flac_metadata(ps: &mut PacketStream) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut marker = [0u8; 4];
+    ps.read_exact(&mut marker)
+        .context("reading .ldf FLAC marker")?;
+    if &marker != b"fLaC" {
+        bail!("unexpected .ldf FLAC marker {marker:02x?}");
+    }
+    out.extend_from_slice(&marker);
+    loop {
+        let mut header = [0u8; 4];
+        ps.read_exact(&mut header)
+            .context("reading .ldf FLAC metadata header")?;
+        let last = header[0] & 0x80 != 0;
+        let len = ((header[1] as usize) << 16) | ((header[2] as usize) << 8) | header[3] as usize;
+        out.extend_from_slice(&header);
+        let start = out.len();
+        out.resize(start + len, 0);
+        ps.read_exact(&mut out[start..])
+            .context("reading .ldf FLAC metadata block")?;
+        if last {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 impl LdfSource {
     fn open(path: &str, file: File, offset: u64) -> Result<Self> {
+        // Cache the FLAC metadata once: a page-boundary seek starts past the
+        // pages that carry it on Ogg-FLAC, and claxon needs them to parse.
+        let mut meta_stream = PacketStream::new(
+            File::open(path).with_context(|| format!("opening {path}"))?,
+            offset,
+        )?;
+        let meta = read_flac_metadata(&mut meta_stream)?;
+        drop(meta_stream);
         let flac = FlacReader::new(PacketStream::new(file, offset)?)
             .context("opening .ldf FLAC stream")?;
         Ok(Self {
@@ -799,20 +893,55 @@ impl LdfSource {
             flac,
             block: Vec::new(),
             block_pos: 0,
+            meta,
+            eof: false,
         })
     }
 
     /// Decode the next FLAC frame into `self.block`. Returns false at EOF.
     fn refill(&mut self) -> Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
         match self.flac.blocks().read_next_or_eof(std::mem::take(&mut self.block)) {
             Ok(Some(block)) => {
                 self.block = block.into_buffer();
                 self.block_pos = 0;
                 Ok(true)
             }
-            Ok(None) => Ok(false),
+            Ok(None) => {
+                self.eof = true;
+                Ok(false)
+            }
             Err(e) => Err(anyhow::anyhow!("FLAC decode error: {e}")),
         }
+    }
+
+    /// Reopen at sample 0 with the ordinary sequential stream.
+    fn reset_from_start(&mut self) -> Result<()> {
+        let file = File::open(&self.path)
+            .with_context(|| format!("reopening {} for seek", self.path))?;
+        self.flac = FlacReader::new(PacketStream::new(file, self.offset)?)
+            .context("reopening .ldf FLAC stream")?;
+        self.block.clear();
+        self.block_pos = 0;
+        self.eof = false;
+        Ok(())
+    }
+
+    /// Read and discard `sample` samples from the current stream position.
+    fn discard_to(&mut self, sample: u64) -> Result<()> {
+        let mut scratch = vec![0f32; 65536];
+        let mut remaining = sample;
+        while remaining > 0 {
+            let want = remaining.min(scratch.len() as u64) as usize;
+            let n = self.read(&mut scratch[..want])?;
+            if n == 0 {
+                break;
+            }
+            remaining -= n as u64;
+        }
+        Ok(())
     }
 }
 
@@ -908,8 +1037,9 @@ fn demote_child_priority(child: &std::process::Child) {
 /// `.flac`/`.ldf` input decoded by an `ffmpeg` child process (C-speed FLAC
 /// decode, output as raw s16le mono on stdout — the same sample values the
 /// Python reference gets from its PyAV s16 resampler). Falls back to claxon
-/// (see `RawFlacSource`/`LdfSource`) if ffmpeg cannot be spawned. Every seek
-/// restarts the child at sample 0 and discards the exact sample count in the
+/// (see `RawFlacSource`/`LdfSource`) if ffmpeg cannot be spawned. Forward
+/// seeks read and discard the delta from the running child; backward seeks
+/// restart the child at sample 0 and discard the exact sample count in the
 /// reader: the 8.0 reference's LoadLDF delivers sample-exact positions for
 /// both Ogg and bare FLAC, and ffmpeg's `-ss` rounds to microseconds.
 struct FfmpegSource {
@@ -918,11 +1048,12 @@ struct FfmpegSource {
     out: std::io::BufReader<std::process::ChildStdout>,
     out_bytes: Vec<u8>,
     out_pos: usize,
-    /// Samples to skip (stdin forward seeks only; file seeks restart).
+    /// Samples still to skip before the next sample `read` returns (the
+    /// pending delta of a forward seek).
     discard: u64,
     /// Fed from stdin: forward-only, `seek_samples` can only skip ahead.
     from_stdin: bool,
-    /// Absolute index of the next sample `read` returns (stdin seeks only).
+    /// Absolute index of the next sample `read` returns.
     pos: u64,
 }
 
@@ -1022,6 +1153,11 @@ impl FfmpegSource {
             ld_decode::teeprintln!("FFMPEG PIPE refill got={got}");
         }
         if got == 0 {
+            // Drop the grown buffer: leaving it at `1 << 20` with `out_pos` at
+            // a partial previous chunk would make a later read (e.g. after a
+            // forward seek past EOF) hand out the zero fill as samples.
+            self.out_bytes.clear();
+            self.out_pos = 0;
             let _ = self.child.wait();
             return Ok(false);
         }
@@ -1059,20 +1195,23 @@ impl SampleSource for FfmpegSource {
     }
 
     fn seek_samples(&mut self, sample: u64) -> Result<()> {
-        if self.from_stdin {
-            if sample < self.pos {
-                bail!(
-                    "stdin is not seekable: cannot go back to sample {sample} (already at {})",
-                    self.pos
-                );
-            }
+        if self.from_stdin && sample < self.pos {
+            bail!(
+                "stdin is not seekable: cannot go back to sample {sample} (already at {})",
+                self.pos
+            );
+        }
+        if sample >= self.pos {
+            // Forward seeks (the lead-in one-second skips, `--start` moves to
+            // a later position, window-cap jumps): decode and drop the delta
+            // from the running child. Restarting it at sample 0 would re-read
+            // everything before the current position on every jump.
             self.discard += sample - self.pos;
             self.pos = sample;
             return Ok(());
         }
-        // Same strategy as `LdfSource::seek_samples`: restart from sample 0
-        // and discard the exact count (the reference's LoadLDF also decodes
-        // from the start for these seeks).
+        // Backward seek: restart from sample 0 and discard the exact count so
+        // the landing sample is exact (ffmpeg's `-ss` rounds to microseconds).
         self.kill();
         *self = Self::spawn(&self.path)?;
         let mut scratch = vec![0f32; 65536];
@@ -1113,9 +1252,10 @@ impl SampleSource for RawFlacSource {
     }
 
     fn seek_samples(&mut self, sample: u64) -> Result<()> {
-        // Same restart-and-discard strategy as the `.ldf` source: FLAC frames
-        // are independently decodable, but sample-level seeks need a decode
-        // from the start (the Python reference does the same for small seeks).
+        // Restart from sample 0 and discard to `sample`: this fallback reader
+        // is a plain sequential FLAC stream (no Ogg granule index to seek on),
+        // so there is no cheaper sample-exact seek here. The `.ldf` reader
+        // uses Ogg page seeks instead (`LdfSource::seek_samples`).
         if std::env::var_os("LD_TRACE_SEEK").is_some() {
             ld_decode::teeprintln!("FLAC SEEK to {sample}");
         }
@@ -1161,27 +1301,60 @@ impl SampleSource for LdfSource {
     }
 
     fn seek_samples(&mut self, sample: u64) -> Result<()> {
-        // FLAC frames are independently decodable, but mapping a sample offset
-        // to an Ogg page needs the granule positions; the simple correct
-        // approach is to restart the decoder and discard samples (the Python
-        // reference does the same for small seeks).
-        let file = File::open(&self.path)
-            .with_context(|| format!("reopening {} for seek", self.path))?;
-        self.flac = FlacReader::new(PacketStream::new(file, self.offset)?)
-            .context("reopening .ldf FLAC stream")?;
-        self.block.clear();
-        self.block_pos = 0;
-
-        let mut scratch = vec![0f32; 65536];
-        let mut remaining = sample;
-        while remaining > 0 {
-            let want = remaining.min(scratch.len() as u64) as usize;
-            let n = self.read(&mut scratch[..want])?;
-            if n == 0 {
-                break;
-            }
-            remaining -= n as u64;
+        // Ogg-FLAC pages end on FLAC frame boundaries and carry a granule
+        // position (the running sample count), so a seek can reopen the stream
+        // at the page that reaches `sample` and discard only the samples left
+        // inside that page. Restarting at sample 0 instead made every
+        // one-second skip in a capture's lead-in re-read everything before it.
+        if sample == 0 || self.offset != 0 {
+            // `ogg::PacketReader::seek_absgp` seeks the file from byte 0, so a
+            // shifted stream (rare) keeps the sequential restart.
+            self.reset_from_start()?;
+            self.discard_to(sample)?;
+            return Ok(());
         }
+        let Some(ps) = PacketStream::seek_to_page(&self.path, &self.meta, sample)? else {
+            // Past the last Ogg granule: behave like skipping to the end.
+            self.block.clear();
+            self.block_pos = 0;
+            self.eof = true;
+            return Ok(());
+        };
+        let mut flac = FlacReader::new(ps).context("reopening .ldf FLAC stream")?;
+        let mut block: Vec<i32> = Vec::new();
+        let block_pos: usize;
+        loop {
+            match flac.blocks().read_next_or_eof(std::mem::take(&mut block)) {
+                Ok(Some(b)) => {
+                    let time = b.time();
+                    let len = b.len() as u64;
+                    let buf = b.into_buffer();
+                    if time + len > sample {
+                        if time > sample {
+                            // The page started after the target (not expected
+                            // with monotonic granules); use the exact restart.
+                            self.reset_from_start()?;
+                            self.discard_to(sample)?;
+                            return Ok(());
+                        }
+                        block_pos = (sample - time) as usize;
+                        block = buf;
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    self.block.clear();
+                    self.block_pos = 0;
+                    self.eof = true;
+                    return Ok(());
+                }
+                Err(e) => return Err(anyhow::anyhow!("FLAC decode error: {e}")),
+            }
+        }
+        self.flac = flac;
+        self.block = block;
+        self.block_pos = block_pos;
+        self.eof = false;
         Ok(())
     }
 }
@@ -1230,8 +1403,14 @@ mod tests {
     }
 
     #[test]
-    fn infers_8bit_extensions() {
+    fn infers_raw_capture_extensions() {
         assert_eq!(infer_format("cap.s16").unwrap(), SampleFormat::S16Le);
+        assert_eq!(infer_format("cap.raw").unwrap(), SampleFormat::S16Le);
+        assert_eq!(infer_format("cap.r16").unwrap(), SampleFormat::U16Le);
+        assert_eq!(infer_format("cap.u16").unwrap(), SampleFormat::U16Le);
+        assert_eq!(infer_format("cap.rf").unwrap(), SampleFormat::F32Le);
+        assert_eq!(infer_format("cap.lds").unwrap(), SampleFormat::Lds);
+        assert_eq!(infer_format("cap.r30").unwrap(), SampleFormat::R30);
         assert_eq!(infer_format("cap.r8").unwrap(), SampleFormat::U8Le);
         assert_eq!(infer_format("cap.u8").unwrap(), SampleFormat::U8Le);
         assert_eq!(infer_format("cap.s8").unwrap(), SampleFormat::S8Le);
@@ -1245,6 +1424,141 @@ mod tests {
 
         widen_s8(&[0x80, 0xff, 0x00, 0x7f], &mut out);
         assert_eq!(out, [-32768.0, -256.0, 0.0, 32512.0]);
+    }
+}
+
+#[cfg(test)]
+mod loader_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let mut p = std::env::temp_dir();
+            p.push(format!("reader_test_{name}_{}_{nanos}", std::process::id()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // 12 000 is a multiple of both packing groups (4 for .lds, 3 for .r30).
+    const N: usize = 12_000;
+    // Unaligned for both groups (mod 4 = 3, mod 3 = 1) with an odd length.
+    const UNALIGNED_START: usize = 1_003;
+    const UNALIGNED_LEN: usize = 5_537;
+
+    fn u10_samples() -> Vec<u16> {
+        (0..N).map(|i| ((i * 37 + 13) % 1024) as u16).collect()
+    }
+
+    fn s16_samples(u10: &[u16]) -> Vec<i16> {
+        u10.iter()
+            .map(|&u| ((i32::from(u) - 512) << 6) as i16)
+            .collect()
+    }
+
+    fn pack_lds(u10: &[u16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(u10.len() / 4 * 5);
+        for g in u10.chunks_exact(4) {
+            out.push((g[0] >> 2) as u8);
+            out.push((((g[0] & 0x03) << 6) | (g[1] >> 4)) as u8);
+            out.push((((g[1] & 0x0F) << 4) | (g[2] >> 6)) as u8);
+            out.push((((g[2] & 0x3F) << 2) | (g[3] >> 8)) as u8);
+            out.push((g[3] & 0xFF) as u8);
+        }
+        out
+    }
+
+    fn pack_r30(u10: &[u16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(u10.len() / 3 * 4);
+        for g in u10.chunks_exact(3) {
+            let word =
+                u32::from(g[0]) | (u32::from(g[1]) << 10) | (u32::from(g[2]) << 20);
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    fn read_n(source: &mut dyn SampleSource, n: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; n];
+        let mut filled = 0usize;
+        while filled < n {
+            let got = source.read(&mut out[filled..]).unwrap();
+            if got == 0 {
+                break;
+            }
+            filled += got;
+        }
+        out.truncate(filled);
+        out
+    }
+
+    fn check(ext: &str, payload: &[u8], expected: &[f32]) {
+        let dir = TempDir::new(ext);
+        let path = dir.0.join(format!("conv.{ext}"));
+        std::fs::write(&path, payload).unwrap();
+        let path_str = path.to_str().unwrap();
+        let format = infer_format(path_str).unwrap();
+        let mut input = open_input(path_str, format).unwrap();
+
+        let full = read_n(input.source.as_mut(), expected.len());
+        assert_eq!(
+            full, expected,
+            ".{ext} full read differs from what was written"
+        );
+
+        input.source.seek_samples(UNALIGNED_START as u64).unwrap();
+        let part = read_n(input.source.as_mut(), UNALIGNED_LEN);
+        assert_eq!(
+            part,
+            &expected[UNALIGNED_START..UNALIGNED_START + UNALIGNED_LEN],
+            ".{ext} unaligned read differs from what was written"
+        );
+        drop(input);
+    }
+
+    #[test]
+    fn raw_formats_roundtrip_including_unaligned_reads() {
+        let u10 = u10_samples();
+        let s16 = s16_samples(&u10);
+        let expected_s16: Vec<f32> = s16.iter().map(|&v| f32::from(v)).collect();
+
+        let s16_bytes: Vec<u8> = s16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        check("s16", &s16_bytes, &expected_s16);
+        check("raw", &s16_bytes, &expected_s16);
+
+        let u16s: Vec<u16> = s16
+            .iter()
+            .map(|&v| (i32::from(v) + 32768) as u16)
+            .collect();
+        let expected_u16: Vec<f32> = u16s.iter().map(|&v| f32::from(v)).collect();
+        let u16_bytes: Vec<u8> = u16s.iter().flat_map(|v| v.to_le_bytes()).collect();
+        check("u16", &u16_bytes, &expected_u16);
+
+        let u8s: Vec<u8> = u10.iter().map(|&u| (u >> 2) as u8).collect();
+        let expected_u8: Vec<f32> = u8s.iter().map(|&v| f32::from(v)).collect();
+        check("u8", &u8s, &expected_u8);
+
+        let rf: Vec<f32> = s16.iter().map(|&v| f32::from(v) / 32768.0).collect();
+        let rf_bytes: Vec<u8> = rf.iter().flat_map(|v| v.to_le_bytes()).collect();
+        check("rf", &rf_bytes, &expected_s16);
+
+        check("lds", &pack_lds(&u10), &expected_s16);
+
+        let expected_r30: Vec<f32> = u10.iter().map(|&u| f32::from(u)).collect();
+        check("r30", &pack_r30(&u10), &expected_r30);
     }
 }
 

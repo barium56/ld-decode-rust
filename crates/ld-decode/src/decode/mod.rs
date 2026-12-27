@@ -33,6 +33,7 @@ mod efm_demod;
 mod efm_pll;
 mod field;
 mod image_cancel;
+mod lapack_lsq;
 mod metrics;
 mod rf_echo;
 mod spur_cancel;

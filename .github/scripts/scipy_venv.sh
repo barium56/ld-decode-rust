@@ -3,9 +3,10 @@
 # (numpy 2.4.6 / scipy 1.18.0, the versions in the bundled 7.3.0 reference
 # python) and print that interpreter's path on stdout.
 #
-# Used by the scipy golden census/verify steps in ci.yml. It exits non-zero if
-# the pinned wheels cannot be installed, so callers can downgrade that to a
-# warning: the census is a measurement, not a parity gate.
+# Used by the scipy golden census/verify steps and the functional/VITS
+# analysis lanes in ci.yml (the copied verifiers need numpy; tomllib comes
+# with CPython 3.12). It exits non-zero if the pinned wheels cannot be
+# installed, so the census step can downgrade that to a warning.
 set -euo pipefail
 
 # The pinned scipy 1.18.0 wheel declares `Requires-Python >=3.12`, so the

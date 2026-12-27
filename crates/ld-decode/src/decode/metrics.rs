@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use crate::decode::field::Field;
+use super::lapack_lsq;
 use rustfft::num_complex::Complex64;
 use rustfft::FftPlanner;
 
@@ -12,9 +13,86 @@ pub(crate) fn hanning(n: usize) -> Vec<f64> {
     if n == 1 {
         return vec![1.0];
     }
+    // `np.hanning(M)`: n = arange(1-M, M, 2); 0.5 + 0.5*cos(pi*n/(M-1)).
+    let m = n as f64;
     (0..n)
-        .map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (n as f64 - 1.0)).cos())
+        .map(|i| {
+            let k = (1 - n as i64 + 2 * i as i64) as f64;
+            0.5 + 0.5 * (std::f64::consts::PI * k / (m - 1.0)).cos()
+        })
         .collect()
+}
+
+/// numpy's pairwise summation (`add.reduce`) for contiguous float64 rows of
+/// up to 128 elements: 8 accumulators stride 8, a fixed reduction tree,
+/// then the trailing elements in order.
+fn pairwise_sum_np(v: &[f64]) -> f64 {
+    let n = v.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n < 8 {
+        let mut res = 0.0f64;
+        for &x in v {
+            res += x;
+        }
+        return res;
+    }
+    if n <= 128 {
+        let mut r = [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]];
+        let mut i = 8usize;
+        let stop = n - (n % 8);
+        while i < stop {
+            for j in 0..8 {
+                r[j] += v[i + j];
+            }
+            i += 8;
+        }
+        let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+        while i < n {
+            res += v[i];
+            i += 1;
+        }
+        return res;
+    }
+    v.iter().sum()
+}
+
+fn mean_np(v: &[f64]) -> f64 {
+    if v.is_empty() {
+        0.0
+    } else {
+        pairwise_sum_np(v) / v.len() as f64
+    }
+}
+
+/// `np.abs` of a complex value (numpy 2.x `simd_cabsolute`):
+/// `larger * sqrt(fma(ratio, ratio, 1))`, `ratio = smaller / larger`.
+fn cabs_np(c: Complex64) -> f64 {
+    let ar = c.re.abs();
+    let ai = c.im.abs();
+    let (la, sm) = if ar >= ai { (ar, ai) } else { (ai, ar) };
+    if la == 0.0 {
+        return 0.0;
+    }
+    let ratio = sm / la;
+    ratio.mul_add(ratio, 1.0).sqrt() * la
+}
+
+/// `np.std(v)` (ddof=0): mean, squared deviations, mean, sqrt.
+fn std_np(v: &[f64]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let m = mean_np(v);
+    let sq: Vec<f64> = v
+        .iter()
+        .map(|&x| {
+            let d = x - m;
+            d * d
+        })
+        .collect();
+    (pairwise_sum_np(&sq) / v.len() as f64).sqrt()
 }
 
 pub(crate) fn median(mut v: Vec<f64>) -> f64 {
@@ -509,36 +587,6 @@ pub(crate) fn polyfit_1(x: &[f64], y: &[f64]) -> (f64, f64) {
     (slope, ym - slope * xm)
 }
 
-fn solve3(a: &mut [[f64; 4]; 3]) -> Option<[f64; 3]> {
-    for c in 0..3 {
-        let mut p = c;
-        for r in c + 1..3 {
-            if a[r][c].abs() > a[p][c].abs() {
-                p = r;
-            }
-        }
-        if a[p][c].abs() < 1e-300 {
-            return None;
-        }
-        a.swap(c, p);
-        for r in c + 1..3 {
-            let f = a[r][c] / a[c][c];
-            for j in c..4 {
-                a[r][j] -= f * a[c][j];
-            }
-        }
-    }
-    let mut x = [0.0; 3];
-    for r in (0..3).rev() {
-        let mut s = a[r][3];
-        for j in r + 1..3 {
-            s -= a[r][j] * x[j];
-        }
-        x[r] = s / a[r][r];
-    }
-    Some(x)
-}
-
 fn multiburst_window_scan(y: &[f64], fs_mhz: f64, wlen: usize, step: usize) -> Vec<(f64, f64, f64)> {
     if y.len() < wlen {
         return Vec::new();
@@ -552,14 +600,17 @@ fn multiburst_window_scan(y: &[f64], fs_mhz: f64, wlen: usize, step: usize) -> V
     for wi in 0..nwin {
         let start = wi * step;
         let seg = &y[start..start + wlen];
-        let m = mean(seg);
+        let m = mean_np(seg);
         let wd: Vec<f64> = seg.iter().map(|&v| v - m).collect();
-        let pp = 2.0 * 2.0f64.sqrt() * std_pop(&wd);
+        let pp = 2.0 * 2.0f64.sqrt() * std_np(&wd);
         if pp < 12.0 {
             continue;
         }
         let xw: Vec<f64> = wd.iter().zip(&win).map(|(&a, &b)| a * b).collect();
-        let spec = rfft_mag(&xw);
+        let spec: Vec<f64> = crate::optimized::numpy_fft::rfft_real_44(&xw)
+            .iter()
+            .map(|&c| cabs_np(c))
+            .collect();
         // argmax over spec[1..]
         let mut k = 1usize;
         let mut best = f64::NEG_INFINITY;
@@ -574,7 +625,8 @@ fn multiburst_window_scan(y: &[f64], fs_mhz: f64, wlen: usize, step: usize) -> V
         }
         let (a, b, c) = (spec[k - 1], spec[k], spec[k + 1]);
         let e_pk = a * a + b * b + c * c;
-        let esum: f64 = spec.iter().map(|&v| v * v).sum();
+        let sq: Vec<f64> = spec.iter().map(|&v| v * v).collect();
+        let esum = pairwise_sum_np(&sq);
         if e_pk < 0.8 * esum {
             continue;
         }
@@ -729,7 +781,7 @@ pub(crate) fn measure_vits_dg_staircase(field: &Field) -> Option<(f64, f64, usiz
                 break;
             }
             zone.truncate(usable);
-            let luma = mean(&zone);
+            let luma = mean_np(&zone);
             let mut pr = 0.0f64;
             let mut pi = 0.0f64;
             for (k, &v) in zone.iter().enumerate() {
@@ -868,26 +920,16 @@ pub(crate) fn measure_vits_multiburst(field: &Field) -> Option<(Vec<(f64, f64)>,
             };
             let seg = &y[extent.0..extent.1];
             let n = seg.len();
-            // Least squares A = [sin t, cos t, 1].
-            let mut ata = [[0.0f64; 4]; 3];
-            let mut atb = [0.0f64; 3];
+            // Least squares A = [sin t, cos t, 1] via the OpenBLAS DGELSD
+            // emulation, so the coefficients match numpy bit for bit.
+            let mut a_col = vec![0.0f64; 3 * n];
             for i in 0..n {
                 let t = 2.0 * std::f64::consts::PI * fmed / (fs_mhz * 1.0e6) * i as f64;
-                let row = [t.sin(), t.cos(), 1.0];
-                for a in 0..3 {
-                    atb[a] += row[a] * seg[i];
-                    for b in 0..3 {
-                        ata[a][b] += row[a] * row[b];
-                    }
-                }
+                a_col[i] = t.sin();
+                a_col[n + i] = t.cos();
+                a_col[2 * n + i] = 1.0;
             }
-            for a in 0..3 {
-                ata[a][3] = atb[a];
-            }
-            let coef = match solve3(&mut ata) {
-                Some(c) => c,
-                None => continue,
-            };
+            let coef = lapack_lsq::lstsq_m3(&a_col, seg, n);
             let amp = 2.0 * coef[0].hypot(coef[1]);
             let mut resid = Vec::with_capacity(n);
             for i in 0..n {

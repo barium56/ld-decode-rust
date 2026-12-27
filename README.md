@@ -1,17 +1,30 @@
 # ld-decode-rust
 
 A from-scratch Rust port of the [ld-decode](https://github.com/happycube/ld-decode)
-Laserdisc RF decoder, tracking the **8.0.0** Python reference. The port targets
-byte-identical `.tbc`, `.pcm`, `.efm`, `.cvbs`, `_audio_0.wav`, `.prefm` and
-SQLite files (`.tbc.db`, `.meta`, `.dropouts.meta`, `.efm.meta`) against the
-Windows Python 8.0 reference (linked SQLite 3.49.1; `.tbc.db` on runs with no
-`speculation_log` rows — speculation runs differ in those rows and in the
-header change counter).
+Laserdisc RF decoder, tracking the **8.0.0** Python reference. Currently pinned to commit [432b7e5](https://github.com/happycube/ld-decode/tree/432b7e57b54663eed6bfaa30040b10f430345b6e).
+
+The port targets byte-identical files (except .log) against the Windows Python 8.0 reference.
 
 Every numeric path reproduces what the reference's bundled library versions
 compute — scipy 1.18.1 / numpy 2.5.3 / numba 0.68 arithmetic, not merely
 mathematically equivalent code. A change that moves a single output byte is a
 bug.
+
+## Speed
+
+The port decodes faster than the Python 8.0 reference and keeps
+byte-identical outputs (see [Verifying parity](#verifying-parity)). On a
+Ryzen 7 5800X3D (8 cores, 16 threads) with a Radeon RX 9070 XT, `-t 10`, an NTSC `.flac` capture and a PAL `.ldf` capture:
+
+| Path | Output | NTSC | PAL |
+| --- | --- | --- | --- |
+| CPU | CVBS | ~44 frames/s | ~40 frames/s |
+| CPU | `--tbc` | ~44 frames/s | ~43 frames/s |
+| `--gpu` | CVBS | ~69 frames/s | ~57 frames/s |
+| `--gpu` | `--tbc` | ~65 frames/s | ~65 frames/s |
+
+The Python 8.0 reference runs at about 7-14 frames/s. Speed depends on
+the CPU, GPU, storage, thread count (`-t`) and input format.
 
 ## What it does today
 
@@ -73,11 +86,11 @@ Prerequisites:
 ```bash
 cargo build --release
 
-# PAL capture, 3 frames from the start
-target/release/ld-decode --PAL --tbc -t 8 -s 0 -l 3 "capture.ldf" out
+# PAL capture, 1000 frames from frame 1000
+target/release/ld-decode --PAL -t 8 -s 1000 -l 1000 "capture.ddd.flac" out
 
 # NTSC capture, 1000 frames from frame 1000
-target/release/ld-decode -t 8 -s 1000 -l 1000 "capture.s16" out
+target/release/ld-decode -t 8 -s 1000 -l 1000 "capture.ddd.flac" out
 ```
 
 The default output is CVBS, as in 8.0; add `--tbc` to write the legacy
@@ -256,6 +269,30 @@ The library tests are hermetic: vendored FFT against stored scipy spectra, numpy
 pairwise summation and `std`, filter construction, sinc LUT, EFM PLL/timing
 goldens, and end-to-end construction fingerprints. Some `#[ignore]`d probes read
 external dumps and are run only where those inputs exist.
+
+`.github/workflows/ci.yml` has four jobs:
+
+- `windows` and `linux`: release build, scipy golden verification/census, smoke
+test, and debug + release `cargo test`.
+- `functional` (Linux): `.github/scripts/functional.sh` ports the 8.0
+reference's non-VITS CTest lane against a pinned `happycube/ld-decode-testdata-ci`
+checkout (`8013c1a3`): decode/thread byte identity, CVBS verification, VITS
+identification/conformance, EFM quality, calibrated decode, raw input formats,
+a synthetic AC3 end-to-end decode and the CVBS verifier CLI failure paths. The
+reference's `differential_phase.py` pattern checks (they import Python
+`lddecode.metrics`), optional `decode-orc` round-trip and tests of the unported
+ld-cut/ld-compress/ld-lds tools are not ported.
+- `vits-conformance` (Linux): `.github/scripts/vits.sh` ports the reference's
+VITS lane (19 radius cuts, whole captures, EFM gates, `--calibration_frames 10`
+decodes), writes a Markdown table to the job summary with
+`analysis/vits_summary.py`, and uploads the `*.conformance.json` reports.
+
+`analysis/` holds the reference verifier scripts (copied from ld-decode 8.0;
+`efm_quality.py` imports the local `efm_score.py`). The jobs need `ffmpeg` and a
+Python with numpy; `.github/scripts/scipy_venv.sh` provides the pinned one. To
+run a lane locally, put the `ld-decode-testdata-ci` checkout at `testdata` and
+run `bash .github/scripts/functional.sh target/release/ld-decode testdata
+build/testout "$PY"` (or `vits.sh` for the VITS sweep).
 
 ## Platform support
 

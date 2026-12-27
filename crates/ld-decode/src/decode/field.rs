@@ -3270,6 +3270,54 @@ impl Field {
         out
     }
 
+    /// NumPy's complex128 `np.mean` reduction (`pairwise_sum`): four lane
+    /// accumulators up to 64 elements, then a recursive split on a multiple
+    /// of four.  Bit-exact parity of the PAL pilot circular mean depends on
+    /// this summation order.
+    fn numpy_complex_mean(angles: &[(f64, f64)]) -> (f64, f64) {
+        fn pairwise_sum(a: &[(f64, f64)]) -> (f64, f64) {
+            let n = a.len();
+            if n < 4 {
+                let mut r = (0.0f64, 0.0f64);
+                for &v in a {
+                    r.0 += v.0;
+                    r.1 += v.1;
+                }
+                return r;
+            }
+            if n <= 64 {
+                let lim = n - (n % 4);
+                let mut r = [a[0], a[1], a[2], a[3]];
+                let mut i = 4;
+                while i < lim {
+                    for j in 0..4 {
+                        r[j].0 += a[i + j].0;
+                        r[j].1 += a[i + j].1;
+                    }
+                    i += 4;
+                }
+                let mut res = (
+                    (r[0].0 + r[1].0) + (r[2].0 + r[3].0),
+                    (r[0].1 + r[1].1) + (r[2].1 + r[3].1),
+                );
+                while i < n {
+                    res.0 += a[i].0;
+                    res.1 += a[i].1;
+                    i += 1;
+                }
+                return res;
+            }
+            let mut n2 = n / 2;
+            n2 -= n2 % 4;
+            let left = pairwise_sum(&a[..n2]);
+            let right = pairwise_sum(&a[n2..]);
+            (left.0 + right.0, left.1 + right.1)
+        }
+        let sum = pairwise_sum(angles);
+        let n = angles.len() as f64;
+        (sum.0 / n, sum.1 / n)
+    }
+
     /// `FieldPAL.refine_linelocs_pilot` (`refine_pilot_zcs`): each line is
     /// moved onto the mean phase of the pilot's zero crossings, measured in
     /// half pilot periods at the line's own frequency.
@@ -3315,13 +3363,16 @@ impl Field {
             zcs[l] = zc.unwrap_or(prev);
             prev = zcs[l];
         }
-        let (mut c, mut sn) = (0.0f64, 0.0f64);
-        for &z in &zcs {
-            let x = z - z.trunc();
-            c += (2.0 * std::f64::consts::PI * x).cos();
-            sn += (2.0 * std::f64::consts::PI * x).sin();
-        }
-        let mut am = sn.atan2(c) / (2.0 * std::f64::consts::PI);
+        let angles: Vec<(f64, f64)> = zcs
+            .iter()
+            .map(|&z| {
+                let x = z - z.trunc();
+                let a = (x * std::f64::consts::PI) * 2.0;
+                (a.cos(), a.sin())
+            })
+            .collect();
+        let (c, sn) = Self::numpy_complex_mean(&angles);
+        let mut am = sn.atan2(c) / (std::f64::consts::PI * 2.0);
         if am < 0.0 {
             am += 1.0;
         }
