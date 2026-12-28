@@ -441,11 +441,47 @@ struct FrameSide {
     audio: Vec<i32>,
 }
 
-/// One frame waiting for its two prepared fields (`to_spec_levels` output).
+enum PrepWork {
+    Ntsc,
+    PalA,
+    PalB,
+}
+
+enum PrepReply {
+    Spec(Vec<f64>),
+    Raw(CvbsField, Vec<u16>),
+}
+
+fn prep_spec(reply: PrepReply) -> Vec<f64> {
+    match reply {
+        PrepReply::Spec(v) => v,
+        PrepReply::Raw(..) => unreachable!("unexpected CVBS prep reply"),
+    }
+}
+
+fn prep_raw(reply: PrepReply) -> (CvbsField, Vec<u16>) {
+    match reply {
+        PrepReply::Raw(field, raw) => (field, raw),
+        PrepReply::Spec(_) => unreachable!("unexpected CVBS prep reply"),
+    }
+}
+
+/// One NTSC frame waiting for its two prepared fields (`to_spec_levels` output).
 struct PendingFrame {
-    a_rx: Receiver<Vec<f64>>,
-    b_rx: Receiver<Vec<f64>>,
+    a_rx: Receiver<PrepReply>,
+    b_rx: Receiver<PrepReply>,
     a: Option<Vec<f64>>,
+    b: Option<Vec<f64>>,
+    first: FrameSide,
+    second: FrameSide,
+}
+
+/// One PAL frame waiting for its resampled fields; A keeps its raw lattice so
+/// the burst-lock residual can be measured before spec-level conversion.
+struct PendingPalFrame {
+    a_rx: Receiver<PrepReply>,
+    b_rx: Receiver<PrepReply>,
+    a: Option<(CvbsField, Vec<u16>)>,
     b: Option<Vec<f64>>,
     first: FrameSide,
     second: FrameSide,
@@ -483,26 +519,27 @@ fn ntsc_spec_levels(f: &CvbsField) -> Vec<f64> {
 }
 
 struct PrepJob {
+    work: PrepWork,
     field: CvbsField,
-    reply: SyncSender<Vec<f64>>,
+    pal_shift: f64,
+    reply: SyncSender<PrepReply>,
 }
 
-/// Small fixed pool for the heavy per-field NTSC frame preparation (chroma DG
-/// FFTs and spec-level remap). Pulling this off the writer thread lets frames
-/// be prepared while the writer thread keeps feeding EFM/audio/dropouts and
-/// writing the previous frames.
-struct NtscPrepPool {
+/// Small fixed pool for the heavy per-frame CVBS field preparation (chroma DG
+/// FFTs, PAL resampling and spec-level remap). Pulling this off the writer
+/// thread lets fields be prepared while the writer thread keeps feeding
+/// EFM/audio/dropouts and writing the previous frames.
+struct CvbsPrepPool {
     tx: Option<std::sync::mpsc::Sender<PrepJob>>,
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 
-impl NtscPrepPool {
-    fn new() -> Self {
+impl CvbsPrepPool {
+    fn new(workers: usize) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<PrepJob>();
         let rx = Arc::new(std::sync::Mutex::new(rx));
-        let n = 2usize;
-        let mut handles = Vec::with_capacity(n);
-        for i in 0..n {
+        let mut handles = Vec::with_capacity(workers);
+        for i in 0..workers {
             let rx = Arc::clone(&rx);
             let h = std::thread::Builder::new()
                 .name(format!("cvbs-prep-{i}"))
@@ -512,7 +549,18 @@ impl NtscPrepPool {
                         guard.recv()
                     };
                     let Ok(job) = job else { break };
-                    let _ = job.reply.send(ntsc_spec_levels(&job.field));
+                    let out = match job.work {
+                        PrepWork::Ntsc => PrepReply::Spec(ntsc_spec_levels(&job.field)),
+                        PrepWork::PalA => {
+                            let raw = job.field.downscale_cvbs(job.pal_shift);
+                            PrepReply::Raw(job.field, raw)
+                        }
+                        PrepWork::PalB => {
+                            let raw = job.field.downscale_cvbs(job.pal_shift);
+                            PrepReply::Spec(job.field.to_spec_levels(&raw))
+                        }
+                    };
+                    let _ = job.reply.send(out);
                 })
                 .expect("spawning CVBS prep worker");
             handles.push(h);
@@ -520,18 +568,35 @@ impl NtscPrepPool {
         Self { tx: Some(tx), handles }
     }
 
-    fn submit(&self, field: CvbsField) -> Receiver<Vec<f64>> {
+    fn submit(&self, field: CvbsField) -> Receiver<PrepReply> {
+        self.submit_job(PrepWork::Ntsc, field, 0.0)
+    }
+
+    fn submit_pal_a(&self, field: CvbsField, pal_shift: f64) -> Receiver<PrepReply> {
+        self.submit_job(PrepWork::PalA, field, pal_shift)
+    }
+
+    fn submit_pal_b(&self, field: CvbsField, pal_shift: f64) -> Receiver<PrepReply> {
+        self.submit_job(PrepWork::PalB, field, pal_shift)
+    }
+
+    fn submit_job(&self, work: PrepWork, field: CvbsField, pal_shift: f64) -> Receiver<PrepReply> {
         let (reply, rx) = std::sync::mpsc::sync_channel(1);
         self.tx
             .as_ref()
             .expect("CVBS prep pool closed")
-            .send(PrepJob { field, reply })
+            .send(PrepJob {
+                work,
+                field,
+                pal_shift,
+                reply,
+            })
             .expect("CVBS prep pool closed");
         rx
     }
 }
 
-impl Drop for NtscPrepPool {
+impl Drop for CvbsPrepPool {
     fn drop(&mut self) {
         self.tx.take();
         for h in self.handles.drain(..) {
@@ -572,8 +637,9 @@ pub struct CvbsWriter {
     phase_seen: bool,
     last_phase: Option<i64>,
 
-    prep_pool: Option<NtscPrepPool>,
+    prep_pool: Option<CvbsPrepPool>,
     pending_frames: VecDeque<PendingFrame>,
+    pending_pal: VecDeque<PendingPalFrame>,
 
     dropout_rows: Vec<(i64, i64, i64, i64)>,
     write_efm: bool,
@@ -633,6 +699,7 @@ impl CvbsWriter {
             last_phase: None,
             prep_pool: None,
             pending_frames: VecDeque::new(),
+            pending_pal: VecDeque::new(),
             dropout_rows: Vec::new(),
             write_efm: opts.write_efm,
             f_efm: None,
@@ -758,7 +825,7 @@ impl CvbsWriter {
             self.drain_pending(true)?;
         }
         let (a_rx, b_rx) = {
-            let pool = self.prep_pool.get_or_insert_with(NtscPrepPool::new);
+            let pool = self.prep_pool.get_or_insert_with(|| CvbsPrepPool::new(2));
             (pool.submit(f_a), pool.submit(f_b))
         };
         self.pending_frames.push_back(PendingFrame {
@@ -775,6 +842,9 @@ impl CvbsWriter {
     /// Commit every ready pending frame in submission order. With `block`
     /// set, wait for the front frame first if it is not ready yet.
     fn drain_pending(&mut self, block: bool) -> Result<()> {
+        if self.pal {
+            return self.drain_pal_pending(block);
+        }
         let mut allow_block = block;
         loop {
             let Some(front) = self.pending_frames.front_mut() else {
@@ -782,7 +852,7 @@ impl CvbsWriter {
             };
             if front.a.is_none() {
                 match front.a_rx.try_recv() {
-                    Ok(v) => front.a = Some(v),
+                    Ok(v) => front.a = Some(prep_spec(v)),
                     Err(TryRecvError::Empty) => {}
                     Err(TryRecvError::Disconnected) => {
                         panic!("CVBS picture thread panicked")
@@ -791,7 +861,7 @@ impl CvbsWriter {
             }
             if front.b.is_none() {
                 match front.b_rx.try_recv() {
-                    Ok(v) => front.b = Some(v),
+                    Ok(v) => front.b = Some(prep_spec(v)),
                     Err(TryRecvError::Empty) => {}
                     Err(TryRecvError::Disconnected) => {
                         panic!("CVBS picture thread panicked")
@@ -816,10 +886,75 @@ impl CvbsWriter {
             allow_block = false;
             let front = self.pending_frames.front_mut().unwrap();
             if front.a.is_none() {
-                front.a = Some(front.a_rx.recv().expect("CVBS picture thread panicked"));
+                front.a = Some(prep_spec(
+                    front.a_rx.recv().expect("CVBS picture thread panicked"),
+                ));
             }
             if front.b.is_none() {
-                front.b = Some(front.b_rx.recv().expect("CVBS picture thread panicked"));
+                front.b = Some(prep_spec(
+                    front.b_rx.recv().expect("CVBS picture thread panicked"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit every ready pending PAL frame in submission order. With
+    /// `block` set, wait for the front frame's resampled fields first.
+    fn drain_pal_pending(&mut self, block: bool) -> Result<()> {
+        let mut allow_block = block;
+        loop {
+            let Some(front) = self.pending_pal.front_mut() else {
+                break;
+            };
+            if front.a.is_none() {
+                match front.a_rx.try_recv() {
+                    Ok(v) => front.a = Some(prep_raw(v)),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        panic!("CVBS prep worker panicked")
+                    }
+                }
+            }
+            if front.b.is_none() {
+                match front.b_rx.try_recv() {
+                    Ok(v) => front.b = Some(prep_spec(v)),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        panic!("CVBS prep worker panicked")
+                    }
+                }
+            }
+            if front.a.is_some() && front.b.is_some() {
+                let pf = self.pending_pal.pop_front().unwrap();
+                let (f_a, a_raw) = pf.a.unwrap();
+                let b = pf.b.unwrap();
+                if let Some(resid) = self.pal_phase_error(&a_raw) {
+                    self.lock_residuals.push(resid);
+                    self.pal_shift +=
+                        (PAL_LOCK_GAIN * resid / 90.0).clamp(-0.05, 0.05);
+                }
+                let a = f_a.to_spec_levels(&a_raw);
+                let mut frame = Vec::with_capacity(PAL_FRAME_SAMPLES);
+                frame.extend_from_slice(&a);
+                frame.extend_from_slice(&b);
+                self.commit_frame(&frame, &pf.first, &pf.second)?;
+                continue;
+            }
+            if !allow_block {
+                break;
+            }
+            allow_block = false;
+            let front = self.pending_pal.front_mut().unwrap();
+            if front.a.is_none() {
+                front.a = Some(prep_raw(
+                    front.a_rx.recv().expect("CVBS prep worker panicked"),
+                ));
+            }
+            if front.b.is_none() {
+                front.b = Some(prep_spec(
+                    front.b_rx.recv().expect("CVBS prep worker panicked"),
+                ));
             }
         }
         Ok(())
@@ -878,10 +1013,8 @@ impl CvbsWriter {
         first: FrameSide,
         second: FrameSide,
     ) -> Result<()> {
-        let mut a_raw;
-        let b_raw;
         if !self.lock_initialised {
-            a_raw = f_a.downscale_cvbs(self.pal_shift);
+            let mut a_raw = f_a.downscale_cvbs(self.pal_shift);
             if let Some(delta) = self.pal_phase_error(&a_raw) {
                 self.pal_shift += delta / 90.0;
                 a_raw = f_a.downscale_cvbs(self.pal_shift);
@@ -898,24 +1031,42 @@ impl CvbsWriter {
                 }
             }
             self.lock_initialised = true;
-            b_raw = f_b.downscale_cvbs(self.pal_shift);
-        } else {
-            b_raw = f_b.downscale_cvbs(self.pal_shift);
-            a_raw = f_a.downscale_cvbs(self.pal_shift);
+            let b_raw = f_b.downscale_cvbs(self.pal_shift);
+            if let Some(resid) = self.pal_phase_error(&a_raw) {
+                self.lock_residuals.push(resid);
+                self.pal_shift +=
+                    (PAL_LOCK_GAIN * resid / 90.0).clamp(-0.05, 0.05);
+            }
+            let a = f_a.to_spec_levels(&a_raw);
+            let b = f_b.to_spec_levels(&b_raw);
+            let mut frame = Vec::with_capacity(PAL_FRAME_SAMPLES);
+            frame.extend_from_slice(&a);
+            frame.extend_from_slice(&b);
+            return self.commit_frame(&frame, &first, &second);
         }
 
-        if let Some(resid) = self.pal_phase_error(&a_raw) {
-            self.lock_residuals.push(resid);
-            self.pal_shift += (PAL_LOCK_GAIN * resid / 90.0).clamp(-0.05, 0.05);
-        }
-
-        let a = f_a.to_spec_levels(&a_raw);
-        let b = f_b.to_spec_levels(&b_raw);
-        let mut frame = Vec::with_capacity(PAL_FRAME_SAMPLES);
-        frame.extend_from_slice(&a);
-        frame.extend_from_slice(&b);
-
-        self.commit_frame(&frame, &first, &second)
+        // The next frame's lock shift depends on this frame's measured
+        // residual, so finish any previous pending frame before submitting
+        // the new pair. Both fields then run on the prep workers while the
+        // writer thread keeps processing the following fields.
+        self.drain_pending(true)?;
+        let shift = self.pal_shift;
+        let (a_rx, b_rx) = {
+            let pool = self.prep_pool.get_or_insert_with(|| CvbsPrepPool::new(2));
+            (
+                pool.submit_pal_a(f_a, shift),
+                pool.submit_pal_b(f_b, shift),
+            )
+        };
+        self.pending_pal.push_back(PendingPalFrame {
+            a_rx,
+            b_rx,
+            a: None,
+            b: None,
+            first,
+            second,
+        });
+        Ok(())
     }
 
     fn write_frame(&mut self, frame: &[f64]) -> Result<bool> {
