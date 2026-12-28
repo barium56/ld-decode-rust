@@ -1,4 +1,4 @@
-//! Bit-exact ports of UCRT's `cos` and `sin`, reconstructed from the
+//! Bit-exact ports of UCRT's `cos`, `sin` and `acos`, reconstructed from the
 //! disassembly of `ucrtbase.dll`.
 //!
 //! Why this exists: on Windows every libm call on the parity path resolves to
@@ -12,7 +12,7 @@
 //! Provenance, so this can be re-derived if it is ever doubted:
 //! - `llvm-objdump -d --disassemble-symbols=cos,sin ucrtbase.dll` for the code,
 //!   and a PE reader for the coefficients it references in rodata.
-//! - UCRT contains **two** implementations of each function and picks one at
+//! - UCRT contains **two** implementations of `cos`/`sin` and picks one at
 //!   run time from a CPU-feature flag (`cmp dword [rip+0xc6e1d], 0` at entry):
 //!   a scalar variant and a VEX/FMA-encoded one. This is the FMA variant, which
 //!   is the one this machine takes -- measured by implementing both and diffing
@@ -20,9 +20,13 @@
 //!   while the FMA variant mismatched 0. The two variants differ from each other
 //!   in 8 970 of those cases, so the reference corpus is necessarily the output
 //!   of one specific variant.
-//! - Validated against the real UCRT on Windows over 1 131 090 arguments
-//!   covering the whole decoder range (`work/numprobe/src/bin/ucrtsincos.rs`):
-//!   0 mismatches for both functions.
+//! - `acos` has no CPU dispatch: `ucrtbase!acos` (`0x1800314a0`) is the scalar
+//!   AMD libm SSE2 routine. Its coefficients below are UCRT's rodata values.
+//! - `cos`/`sin` validated against the real UCRT on Windows over 1 131 090
+//!   arguments covering the whole decoder range
+//!   (`work/numprobe/src/bin/ucrtsincos.rs`): 0 mismatches.
+//! - `acos` is pinned against real UCRT outputs for both approximation
+//!   branches, their boundaries and the special cases (`work/acos_probe.py`).
 //!
 //! Rust's `mul_add` is the correctly-rounded fused multiply-add, so it matches
 //! `vfmadd`/`vfnmadd` exactly; a plain `a * b + c` would not.
@@ -282,6 +286,103 @@ fn platform_sin(x: f64) -> f64 {
     x.sin()
 }
 
+// --- acos -------------------------------------------------------------------
+//
+// UCRT's `acos` is the scalar AMD libm SSE2 routine (no FMA, no CPU dispatch).
+// Plain `*`/`+`/`-`/`/` keep the original operation order; the tests pin the
+// result to bit patterns read from the real UCRT.
+
+const ACOS_PI: f64 = 3.141592653589793; // 0x400921fb54442d18
+const ACOS_PIO2: f64 = 1.5707963267948966; // 0x3ff921fb54442d18
+const ACOS_PIO2_LO: f64 = 6.123233995736766e-17; // 0x3c91a62633145c07
+// Rational approximation on r in [0, 0.5], in UCRT's Horner order.
+const ACOS_P5: f64 = 4.82901920344787e-05; // 0x3f0951665d321061
+const ACOS_P4: f64 = 0.0010924269723507467; // 0x3f51e5f887a62135
+const ACOS_P3: f64 = 0.054998980923568586; // 0x3fac28d390c29690
+const ACOS_P2: f64 = 0.27555817525693765; // 0x3fd1a2bec1b7ef59
+const ACOS_P1: f64 = 0.4450172168676356; // 0x3fdc7b297e269eac
+const ACOS_P0: f64 = 0.22748583555693502; // 0x3fcd1e4180029834
+const ACOS_Q4: f64 = 0.10586942208720437; // 0x3fbb1a422982ce76
+const ACOS_Q3: f64 = 0.9436391370324927; // 0x3fee324ab418f78d
+const ACOS_Q2: f64 = 2.76568859157271; // 0x40062021571dccfc
+const ACOS_Q1: f64 = 3.2843150572095867; // 0x400a4646f903cdea
+const ACOS_Q0: f64 = 1.3649150133416104; // 0x3ff5d6b12001f228
+
+/// `ucrtbase!acos` (`0x1800314a0`): arccosine with UCRT's exact rounding.
+///
+/// The decoder needs this ported because the Python reference's `np.arccos`
+/// calls the platform libm: glibc's `acos` differs from UCRT's on some of the
+/// `finverse_mtf_base` frequencies, which moved that filter's hash on Linux.
+pub fn acos(x: f64) -> f64 {
+    let ux = x.to_bits();
+    let abs_bits = ux & 0x7fff_ffff_ffff_ffff;
+    if abs_bits > 0x7ff0_0000_0000_0000 {
+        // NaN: UCRT's domain handler returns the input quieted.
+        return f64::from_bits(ux | 0x0008_0000_0000_0000);
+    }
+    let biased = (ux >> 52) & 0x7ff;
+    if biased < 0x3c7 {
+        // |x| < 2^-56 (including zero and subnormals): arccos(x) rounds to pi/2.
+        return ACOS_PIO2;
+    }
+    if biased >= 0x3ff {
+        if x == 1.0 {
+            return 0.0;
+        }
+        if x == -1.0 {
+            return ACOS_PI;
+        }
+        // |x| > 1 or infinity: UCRT's domain-error result.
+        return f64::from_bits(0xfff8_0000_0000_0000);
+    }
+
+    let x_negative = (ux >> 63) != 0;
+    let y_abs = if x_negative { -x } else { x };
+    let transform = biased >= 0x3fe; // |x| >= 0.5
+    let (r, s, y) = if transform {
+        let r = (1.0 - y_abs) * 0.5;
+        let s = r.sqrt();
+        (r, s, s)
+    } else {
+        (y_abs * y_abs, 0.0, y_abs)
+    };
+
+    let mut p = r * ACOS_P5;
+    p += ACOS_P4;
+    p *= r;
+    p -= ACOS_P3;
+    p *= r;
+    p += ACOS_P2;
+    p *= r;
+    p -= ACOS_P1;
+    p *= r;
+    p += ACOS_P0;
+    p *= r;
+
+    let mut q = r * ACOS_Q4;
+    q -= ACOS_Q3;
+    q *= r;
+    q += ACOS_Q2;
+    q *= r;
+    q -= ACOS_Q1;
+    q *= r;
+    q += ACOS_Q0;
+
+    let u = p / q;
+
+    if transform {
+        if x_negative {
+            ACOS_PI - 2.0 * (s + (y * u - ACOS_PIO2_LO))
+        } else {
+            let s1 = f64::from_bits(s.to_bits() & 0xffff_ffff_0000_0000);
+            let c = (r - s1 * s1) / (s + s1);
+            2.0 * s1 + (2.0 * c + 2.0 * y * u)
+        }
+    } else {
+        ACOS_PIO2 - (x - (ACOS_PIO2_LO - x * u))
+    }
+}
+
 // --- C ABI shims for the vendored C++ FFT -----------------------------------
 //
 // `vendor/ducc0/math/unity_roots.h` builds every FFT twiddle with the platform
@@ -351,6 +452,41 @@ mod tests {
         for x in [0.5, 3.0, 2.5, 6.283185307179586] {
             assert_eq!(sin(-x).unwrap().to_bits(), (-sin(x).unwrap()).to_bits());
             assert_eq!(cos(-x).unwrap().to_bits(), cos(x).unwrap().to_bits());
+        }
+    }
+
+    /// Bit patterns read from the real Windows `ucrtbase!acos`
+    /// (`work/acos_probe.py`). They cover both approximation branches and
+    /// both signs, plus the special cases.
+    #[test]
+    fn acos_matches_ucrt_bit_patterns() {
+        let cases: &[(f64, u64)] = &[
+            (0.0, 0x3ff921fb54442d18),
+            (-0.0, 0x3ff921fb54442d18),
+            (1.0e-17, 0x3ff921fb54442d18),
+            (f64::from_bits(0x3c60000000000000), 0x3ff921fb54442d18), // 2^-57
+            (f64::from_bits(0x3c70000000000000), 0x3ff921fb54442d18), // 2^-56
+            (0.25, 0x3ff51700e0c14b25),
+            (0.3, 0x3ff441f5ecbeef59),
+            (0.49999999999999994, 0x3ff0c152382d7366),
+            (0.5, 0x3ff0c152382d7366),
+            (0.75, 0x3fe720a392c1d955),
+            (0.999, 0x3fa6e634e566a29e),
+            (-0.25, 0x3ffd2cf5c7c70f0c),
+            (-0.3, 0x3ffe0200bbc96ad8),
+            (-0.5, 0x4000c152382d7366),
+            (-0.75, 0x400359d26f93b6c3),
+            (-0.999, 0x4008c66280ae928e),
+            (1.0, 0x0000000000000000),
+            (-1.0, 0x400921fb54442d18),
+            (2.0, 0xfff8000000000000),
+            (-2.0, 0xfff8000000000000),
+            (f64::INFINITY, 0xfff8000000000000),
+            (f64::NEG_INFINITY, 0xfff8000000000000),
+            (f64::from_bits(0x7ff8000000000000), 0x7ff8000000000000),
+        ];
+        for &(x, want) in cases {
+            assert_eq!(acos(x).to_bits(), want, "acos({x:?})");
         }
     }
 }

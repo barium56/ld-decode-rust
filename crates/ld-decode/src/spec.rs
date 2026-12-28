@@ -2397,7 +2397,10 @@ fn compute_mtf_single(freq_hz: f64, fps: f64) -> f64 {
         return 0.0;
     }
     let r = freq_mhz / fmax;
-    (2.0 / PI) * (r.acos() - (r * (1.0 - (r * r)).sqrt()))
+    // np.arccos calls the platform libm; use the UCRT port so Linux matches
+    // the Windows reference bit-for-bit.
+    let acos_r = crate::optimized::ucrt_math::acos(r);
+    (2.0 / PI) * (acos_r - (r * (1.0 - (r * r)).sqrt()))
 }
 
 /// numpy `np.interp(x, xp, fp)` for a scalar x (linear, clamped ends).
@@ -3011,8 +3014,10 @@ fn compute_filters(
         let phase: Vec<Complex64> = excess
             .iter()
             .map(|&e| {
-                let n = e.norm();
-                Complex64::new(e.re / n, e.im / n)
+                // np.abs(complex128) uses numpy's scaled-FMA magnitude, not hypot,
+                // and numpy's complex/real division multiplies by the reciprocal.
+                let n = np_abs(e);
+                np_cdiv(e, Complex64::new(n, 0.0))
             })
             .collect();
         let prod: Vec<Complex64> = fvideo_gd
@@ -3726,7 +3731,7 @@ mod tests {
         ("fvideo_eq", 0x53a53043cdc1b9c9),
         ("fvideo0", 0xbe524764ff24322a),
         ("fvideo1", 0x9ea408e2c725f267),
-        ("fvideo2", 0xad2c18ebddae2c8c),
+        ("fvideo2", 0x63982f1b5783b84e),
         ("fvideo_rfft32_0", 0xb8d22a3430c27240),
         ("fvideo_rfft32_1", 0xb338dfeca9872adb),
         ("fvideo_rfft32_2", 0xb1002b5d2112c6c3),
@@ -3759,7 +3764,7 @@ mod tests {
         ("fvideo_eq", 0x53a53043cdc1b9c9),
         ("fvideo0", 0x4ce687313eefe829),
         ("fvideo1", 0xa81fbeaddc35284f),
-        ("fvideo2", 0x524ede96ec6b7422),
+        ("fvideo2", 0x943ba5e017805b1a),
         ("fvideo_rfft32_0", 0xcc47caa424f183b6),
         ("fvideo_rfft32_1", 0x661bf9b4d88161c0),
         ("fvideo_rfft32_2", 0xa1c3718119b51570),
@@ -3792,7 +3797,7 @@ mod tests {
         ("fvideo_eq", 0x53a53043cdc1b9c9),
         ("fvideo0", 0x0627f51c47df24cf),
         ("fvideo1", 0x8ecaa38fa44da3d2),
-        ("fvideo2", 0x5f13895640b5785e),
+        ("fvideo2", 0x4c90eeae407c6067),
         ("fvideo_rfft32_0", 0x32543d044b99e924),
         ("fvideo_rfft32_1", 0xd32faa192c826937),
         ("fvideo_rfft32_2", 0x394980efceb3221f),
@@ -3825,7 +3830,7 @@ mod tests {
         ("fvideo_eq", 0x53a53043cdc1b9c9),
         ("fvideo0", 0xae6f1921411feed7),
         ("fvideo1", 0x925662cec2e3973f),
-        ("fvideo2", 0x1cf1a7b81a6a234d),
+        ("fvideo2", 0xdf549dec457988be),
         ("fvideo_rfft32_0", 0x73f9c3db645c5416),
         ("fvideo_rfft32_1", 0x5355dc42862f4025),
         ("fvideo_rfft32_2", 0x14007748f262b1d8),
@@ -3860,7 +3865,7 @@ mod tests {
         ("fvideo_eq", 0x53a53043cdc1b9c9),
         ("fvideo0", 0x08388b8d6fbf410a),
         ("fvideo1", 0x3c9bba87eba0e04e),
-        ("fvideo2", 0x0e5c98c745445212),
+        ("fvideo2", 0xb970812c20d4306b),
         ("fvideo_rfft32_0", 0x0824a5c3554c433e),
         ("fvideo_rfft32_1", 0x0b8c34f1905813c1),
         ("fvideo_rfft32_2", 0x8028c12bcc9ac92a),
