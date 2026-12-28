@@ -79,7 +79,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--ref",
-        default=os.environ.get("LD_REF_TREE", os.path.join(HERE, "..", "..", "_ld-decode-7.4.0-release-ref")),
+        default=os.environ.get("LD_REF_TREE", os.path.join(HERE, "..", "..", "_ld-decode-8.0.0-ref")),
         help="ld-decode tree to take lddecode.efm_pll from",
     )
     args = ap.parse_args()

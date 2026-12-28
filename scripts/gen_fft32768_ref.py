@@ -4,13 +4,13 @@
 # The hermetic FFT gate in the crate only covered n=1024 for a long time, but the
 # demod kernel only ever transforms 32768-point blocks (`blocklen`), so the size
 # that actually decides output parity had no bit-for-bit gate against the
-# reference library. Run this with the bundled 7.3.0 python, which carries the
-# scipy/numpy the port targets (scipy 1.18.0, numpy 2.4.6):
+# reference library. Run this with the bundled 8.0 reference python, which
+# carries the scipy/numpy the port targets (scipy 1.18.1, numpy 2.5.5):
 #
-#   cd <repo>
-#   PYTHONHOME="$PWD/_ld-decode-7.3.0-release-ref/python" \
-#   PYTHONPATH="$PWD/_ld-decode-7.3.0-release-ref" \
-#     _ld-decode-7.3.0-release-ref/python/python.exe \
+#   cd <workspace>
+#   PYTHONHOME="$PWD/_ld-decode-8.0.0-windows-ref/python" \
+#   PYTHONPATH="$PWD/_ld-decode-8.0.0-windows-ref/python/Lib/site-packages" \
+#     _ld-decode-8.0.0-windows-ref/python/python.exe \
 #     ld-decode-rust/scripts/gen_fft32768_ref.py
 #
 # Output: raw little-endian f64 (complex files interleaved re, im).

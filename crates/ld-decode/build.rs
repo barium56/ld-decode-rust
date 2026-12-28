@@ -1,4 +1,4 @@
-// Builds the vendored ducc0 FFT library (the exact version scipy 1.18.0 uses
+// Builds the vendored ducc0 FFT library (the exact version scipy 1.18.1 uses
 // behind `scipy.fft`, i.e. `scipy.fft._duccfft`) plus a small C shim into
 // static libs linked into this crate.
 //

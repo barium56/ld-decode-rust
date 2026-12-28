@@ -570,7 +570,7 @@ mod tests {
 
     #[test]
     fn float32_trig_matches_numpy_2_5() {
-        // Values and bit patterns from NumPy 2.5.3 np.cos/np.sin on float32.
+        // Values and bit patterns from NumPy 2.5.5 np.cos/np.sin on float32.
         const INPUTS: [u32; 16] = [
             0x00000000, 0x322bcc77, 0x3a64c388, 0x3c2c0831, 0x3d567750, 0x3dcccccd,
             0x3e99999a, 0x3f000000, 0x3f490fdb, 0x3f800000, 0x3f9e0419, 0xbe99999a,

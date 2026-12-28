@@ -665,8 +665,8 @@ pub fn irfft_f32_batch_rows_strided(
 mod tests {
     use super::*;
 
-    // Reference outputs were produced by `scipy.fft` (scipy 1.18.0 in the
-    // bundled 7.3.0 release python). The FFI must reproduce them bit-for-bit.
+    // Reference outputs were produced by `scipy.fft` (scipy 1.18.1 in the
+    // bundled 8.0 reference python). The FFI must reproduce them bit-for-bit.
     //
     // One set, both platforms: ducc0 would otherwise compute its unity roots
     // from the platform C library's sin/cos (vendor/ducc0/math/unity_roots.h),
@@ -684,8 +684,8 @@ mod tests {
         data.iter().map(|d| Complex64::new(d[0], d[1])).collect()
     }
 
-    /// Forward FFT at 1024 must reproduce scipy 1.18.0 (`scipy.fft._duccfft`)
-    /// bit-for-bit. Reference produced by the bundled 7.3.0 release python.
+    /// Forward FFT at 1024 must reproduce scipy 1.18.1 (`scipy.fft._duccfft`)
+    /// bit-for-bit. Reference produced by the bundled 8.0 reference python.
     #[test]
     fn fft_matches_scipy_1024() {
         let x = to_complex(SCI_PY_IN_1024);
@@ -808,9 +808,9 @@ mod tests {
     // demod kernel only ever transforms 32768-point blocks (`blocklen`), so the
     // size that actually decides output parity needs its own bit-for-bit check
     // against the reference library. Goldens: `scripts/gen_fft32768_ref.py`
-    // under the bundled 7.3.0 python (scipy 1.18.0, numpy 2.4.6), raw
+    // under the bundled 8.0 reference python (scipy 1.18.1, numpy 2.5.5), raw
     // little-endian f64, complex files interleaved re/im.
-    // One golden set for every platform: these values are what scipy 1.18.0
+    // One golden set for every platform: these values are what scipy 1.18.1
     // produces on Windows, and since the FFT twiddles now come from the ported
     // UCRT `cos`/`sin` (`optimized::ucrt_math`) rather than from the platform
     // libm, Linux reproduces them exactly. There is deliberately no per-platform

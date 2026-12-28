@@ -7,13 +7,13 @@
 # complex64 half spectrum, i.e. a single-precision r2c plus the conjugate
 # reflection. `ffi_ducc::rfft_f32` is that transform on the vendored ducc0.
 #
-# Run this with the bundled 7.4.0 interpreter, which carries the scipy the port
-# targets (scipy 1.18.1, numpy 2.5.3):
+# Run this with the bundled 8.0 reference python, which carries the scipy/numpy
+# the port targets (scipy 1.18.1, numpy 2.5.5):
 #
-#   cd <repo>
-#   PYTHONHOME="$PWD/_ld-decode-7.4.0-release-ref/python" \
-#   PYTHONPATH="$PWD/_ld-decode-7.4.0-release-ref" \
-#     _ld-decode-7.4.0-release-ref/python/python.exe \
+#   cd <workspace>
+#   PYTHONHOME="$PWD/_ld-decode-8.0.0-windows-ref/python" \
+#   PYTHONPATH="$PWD/_ld-decode-8.0.0-windows-ref/python/Lib/site-packages" \
+#     _ld-decode-8.0.0-windows-ref/python/python.exe \
 #     ld-decode-rust/scripts/gen_rfft_f32_ref.py
 #
 # Output: raw little-endian f32 input (32768), raw little-endian f32 complex64

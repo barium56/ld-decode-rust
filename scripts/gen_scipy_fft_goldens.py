@@ -2,7 +2,7 @@
 # FFT and filter tests compare against.
 #
 # There is exactly ONE golden set, shared by every platform, and its values are
-# what scipy 1.18.0 produces on Windows (UCRT). That is deliberate: the parity
+# what scipy 1.18.1 produces on Windows (UCRT). That is deliberate: the parity
 # target of this project is the Windows Python reference.
 #
 # Why one set needs no platform conditionals any more:

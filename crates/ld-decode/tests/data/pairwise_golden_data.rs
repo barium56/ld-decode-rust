@@ -1,4 +1,4 @@
-// Auto-generated from work/pairwise_golden.json (validated vs bundled numpy 2.4.6).
+// Auto-generated from work/pairwise_golden.json (validated vs bundled numpy 2.5.5).
 // (sum, std, data) per case.
 
 pub(crate) static GOLDEN_0: (f64, f64, &[f64]) = (8.84680809284098, 0.04664811094033449, &[1.237624224271763, 1.2834271266401431, 1.2174537013283828, 1.2008181654290928, 1.3116228792205875, 1.2565162305486042, 1.3393457654024057]);

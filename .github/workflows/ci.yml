@@ -3,7 +3,7 @@ name: CI
 # Windows x86-64 and Linux x86-64, both deliberately x86-64: the vendored
 # ducc0 FFT in `crates/ld-decode/build.rs` is compiled at the 128-bit SIMD
 # baseline (SSE2 on x86-64) with no AVX/FMA, single-threaded, so that it
-# reproduces the rounding of the scipy 1.18.0 wheel this port is parity-locked
+# reproduces the rounding of the scipy 1.18.1 wheel this port is parity-locked
 # to. On Windows that is clang-cl with MSVC ABI/STL; on Linux clang++/g++ with
 # the GNU dialect. ducc0 selects its SIMD width from the compiler's predefined
 # macros, so both select the same kernels.
@@ -61,7 +61,11 @@ env:
 jobs:
   windows:
     name: Build, test and smoke (windows x86_64)
-    runs-on: windows-latest
+    # Pin to windows-2022, matching release.yml. windows-latest ships VS 18,
+    # whose STL requires Clang 22+, but the installed clang-cl is Clang 20;
+    # build.rs selects clang-cl for the vendored ducc0 build, which therefore
+    # fails the STL1000 compiler-version check.
+    runs-on: windows-2022
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -70,14 +74,14 @@ jobs:
         uses: dtolnay/rust-toolchain@nightly
         with:
           # Pinned to the nightly this port is developed and verified with.
-          # Several tests assert bit-level agreement with scipy 1.18.0
+          # Several tests assert bit-level agreement with scipy 1.18.1
           # references, and codegen drift between nightlies moves them, so
           # bump this deliberately and re-run the suite -- never float on
           # `nightly`.
           toolchain: nightly-2026-10-29
 
       - name: Install Python (for the scipy golden verification)
-        # The pinned scipy 1.18.0 wheel needs CPython >= 3.12.
+        # The pinned scipy 1.18.1 wheel needs CPython >= 3.12.
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -101,7 +105,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! PY="$(bash .github/scripts/scipy_venv.sh)"; then
-            echo "::error::could not install the pinned numpy 2.4.6 / scipy 1.18.0 wheels; the golden verify is the Windows parity gate and must not be skipped"
+            echo "::error::could not install the pinned numpy 2.5.5 / scipy 1.18.1 wheels; the golden verify is the Windows parity gate and must not be skipped"
             exit 1
           fi
           "$PY" scripts/gen_scipy_fft_goldens.py --verify
@@ -171,7 +175,7 @@ jobs:
           ffmpeg -version | head -1
 
       - name: Install Python (for the scipy goldens)
-        # The pinned scipy 1.18.0 wheel needs CPython >= 3.12; ubuntu-22.04's
+        # The pinned scipy 1.18.1 wheel needs CPython >= 3.12; ubuntu-22.04's
         # default python3 is 3.10, for which that wheel does not exist.
         uses: actions/setup-python@v5
         with:
@@ -188,7 +192,7 @@ jobs:
       - name: Measure scipy cross-platform drift (census)
         # The reference's own FFT twiddles come from the platform libm, so
         # scipy-on-Linux and scipy-on-Windows are not the same numbers, and this
-        # run quantifies that: scipy 1.18.0 here, from the committed
+        # run quantifies that: scipy 1.18.1 here, from the committed
         # platform-independent inputs, diffed against the committed (Windows)
         # goldens that the Rust tests now reproduce on both platforms. It is
         # documentation of what the UCRT ports neutralise, not a gate: it always

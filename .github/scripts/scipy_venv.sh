@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Create a throwaway virtualenv holding the exact numpy/scipy the port targets
-# (numpy 2.4.6 / scipy 1.18.0, the versions in the bundled 7.3.0 reference
+# (numpy 2.5.5 / scipy 1.18.1, the versions in the bundled 8.0 reference
 # python) and print that interpreter's path on stdout.
 #
 # Used by the scipy golden census/verify steps and the functional/VITS
@@ -9,7 +9,7 @@
 # installed, so the census step can downgrade that to a warning.
 set -euo pipefail
 
-# The pinned scipy 1.18.0 wheel declares `Requires-Python >=3.12`, so the
+# The pinned scipy 1.18.1 wheel declares `Requires-Python >=3.12`, so the
 # interpreter must satisfy that or pip fails with "Could not find a version"
 # (ubuntu-22.04's default python3 is 3.10). Newest first; `python` is included
 # because actions/setup-python on Windows provides that name, not python3.
@@ -22,7 +22,7 @@ for cand in python3.13 python3.12 python3 python; do
   fi
 done
 if [ -z "$PY" ]; then
-  echo "no python >= 3.12 found (scipy 1.18.0 requires it)" >&2
+  echo "no python >= 3.12 found (scipy 1.18.1 requires it)" >&2
   exit 1
 fi
 
@@ -41,6 +41,6 @@ fi
 
 "$VPY" -m pip install --quiet --disable-pip-version-check --upgrade pip >&2
 "$VPY" -m pip install --quiet --disable-pip-version-check \
-  "numpy==2.4.6" "scipy==1.18.0" >&2
+  "numpy==2.5.5" "scipy==1.18.1" >&2
 
 echo "$VPY"

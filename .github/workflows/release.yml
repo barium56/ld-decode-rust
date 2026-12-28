@@ -87,7 +87,7 @@ jobs:
         uses: dtolnay/rust-toolchain@nightly
         with:
           # Defaults to the nightly this port is developed and verified with:
-          # several tests assert bit-level agreement with scipy 1.18.0
+          # several tests assert bit-level agreement with scipy 1.18.1
           # references, and codegen drift between nightlies moves them. The
           # dispatch input exists so an artifact can be built with another
           # toolchain on purpose -- it is empty on a tag push, hence the
