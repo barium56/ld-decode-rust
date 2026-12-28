@@ -18,8 +18,9 @@
 //! Numerics follow the reference's compiled form:
 //! - `image_cancel_moments` is plain f64 (not fastmath): sequential sums.
 //! - `image_cancel_project` is numba fastmath: the phase normalisation uses
-//!   the hardware `rsqrtss` + one Newton step, the cubic projections compute
-//!   their per-sample products in f32 (FMA contraction as emitted by LLVM),
+//!   AMD's `rsqrtss` result table (pinned in `optimized::rsqrt`, so results do
+//!   not depend on the host CPU) + one Newton step; the cubic projections
+//!   compute their per-sample products in f32 (FMA contraction as emitted by LLVM),
 //!   widen to f64 and accumulate in four interleaved lanes, reduced as
 //!   `(lane0 + lane2) + (lane1 + lane3)`; the 0-3 tail samples are added
 //!   sequentially to the reduced sums.
@@ -36,6 +37,7 @@ use std::cell::RefCell;
 use rustfft::num_complex::{Complex32, Complex64};
 
 use crate::ffi_ducc;
+use crate::optimized::rsqrt::rsqrt_amd;
 use crate::spec::{np_abs, numpy_cos, numpy_sin};
 
 use super::demodblock::{bandpower, DemodSpecRef};
@@ -702,24 +704,6 @@ fn image_cancel_moments(x: &[f32], start: usize, stop: usize) -> [f64; 7] {
     m
 }
 
-/// Hardware `rsqrtss` (LLVM's fastmath expansion of `1.0 / sqrt(x)` in
-/// `image_cancel_project`, followed by one Newton step). The non-x86 fallback
-/// is correctly rounded (parity is only defined against the x86-64 reference).
-#[inline]
-fn rsqrt_approx(x: f32) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        unsafe {
-            use std::arch::x86_64::{_mm_cvtss_f32, _mm_rsqrt_ss, _mm_set_ss};
-            _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(x)))
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        1.0f32 / x.sqrt()
-    }
-}
-
 /// Per-sample f32 product terms for `image_cancel_project`, exactly as the
 /// numba-fastmath vectorised loop computes them (FMA contraction included):
 /// returns `terms[group][re/im][x**0..x**3]`.
@@ -790,6 +774,7 @@ fn image_cancel_project(
 
     // p[t] = pv[t] * conj(a[t]) / max(|a[t]|, afloor). LLVM's fastmath
     // expansion: 1/sqrt(s) = rsqrtss(s) refined by one Newton step in f32.
+    // `rsqrtss` is CPU-dependent; `rsqrt_amd` pins the reference CPU's table.
     let mut p = vec![Complex32::new(0.0, 0.0); l];
     for t in 0..l {
         let are = a[t].re;
@@ -802,7 +787,7 @@ fn image_cancel_project(
             // if peak rounded to zero, which the caller skips).
             continue;
         }
-        let r = rsqrt_approx(s);
+        let r = rsqrt_amd(s);
         let u = s * r;
         let v = u.mul_add(r, -3.0f32);
         let w = r * -0.5f32;

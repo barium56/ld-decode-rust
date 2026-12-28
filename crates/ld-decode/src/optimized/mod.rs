@@ -1,5 +1,6 @@
 mod fast_math;
 pub(crate) mod numpy_fft;
+pub(crate) mod rsqrt;
 mod scale_field;
 pub(crate) mod sinc;
 mod sosfiltfilt;
