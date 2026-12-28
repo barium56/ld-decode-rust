@@ -11,12 +11,13 @@ name: CI
 # The real end-to-end gate is b3sum 4/4 against the `F:\DdD` references, which
 # needs the capture files and hours of runtime; it stays a local, manual check.
 # What CI can gate is everything below that: build, the hermetic scipy/numpy
-# fidelity tests, a full CLI run through every output writer, and on Linux the
-# functional and VITS conformance lanes ported from the 8.0 reference CI
-# (`.github/scripts/functional.sh`, `.github/scripts/vits.sh` and the analysis
-# verifiers they call, copied from the reference into `analysis/`). Both lanes
-# checkout the pinned happycube/ld-decode-testdata-ci tree, the same capture
-# set the reference workflows use.
+# fidelity tests, a full CLI run through every output writer, and the
+# functional and VITS conformance lanes on both platforms, ported from the 8.0
+# reference CI (`.github/scripts/functional.sh`, `.github/scripts/vits.sh` and
+# the analysis verifiers they call, copied from the reference into
+# `analysis/`). Both lanes checkout the pinned happycube/ld-decode-testdata-ci
+# tree, the same capture set the reference workflows use, and run under Git
+# Bash on Windows.
 #
 # Do not set RUSTFLAGS in these workflows: an env RUSTFLAGS replaces
 # `.cargo/config.toml`'s `target-cpu=x86-64-v3`, which is part of the verified
@@ -221,11 +222,24 @@ jobs:
           if-no-files-found: error
 
   functional:
-    name: Functional tests (linux x86_64)
+    name: Functional tests (${{ matrix.label }})
     # Reference lane: cmake/ctest `-LE vits` (decode contracts, CVBS/VITS
-    # verification, EFM quality, calibrated decode, raw input formats, AC3).
-    needs: linux
-    runs-on: ubuntu-22.04
+    # verification, EFM quality, calibrated decode, raw input formats, AC3),
+    # ported to bash and Python so it runs on both platforms. The checks are
+    # byte identity between serial and threaded decodes of the same capture
+    # plus the verifier's quality bands, so they do not assume one OS.
+    needs: [windows, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux x86_64
+            runner: ubuntu-22.04
+            bin: target/release/ld-decode
+          - label: windows x86_64
+            runner: windows-2022
+            bin: target/release/ld-decode.exe
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -246,11 +260,23 @@ jobs:
           toolchain: nightly-2026-10-29
 
       - name: Install C++ toolchain and FFmpeg
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential clang ffmpeg
           clang++ --version | head -1
           ffmpeg -version | head -1
+
+      - name: Install FFmpeg
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install ffmpeg --yes --no-progress
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            throw 'FFmpeg was not added to PATH'
+          }
+          ffmpeg -version | Select-Object -First 1
 
       - name: Install Python (for the analysis verifiers)
         uses: actions/setup-python@v5
@@ -258,26 +284,40 @@ jobs:
           python-version: '3.12'
 
       - name: Build release
-        run: cargo build --release --workspace
-
-      - name: Install analysis Python dependencies
         shell: bash
-        run: |
-          set -euo pipefail
-          PY="$(bash .github/scripts/scipy_venv.sh)"
-          echo "PY=$PY" >> "$GITHUB_ENV"
+        run: cargo build --release --workspace
 
       - name: Run functional tests
         shell: bash
-        run: bash .github/scripts/functional.sh target/release/ld-decode testdata build/testout "$PY"
+        # The pinned numpy/scipy venv is built in the same step as the run,
+        # so the interpreter path never crosses a step boundary.
+        run: |
+          set -euo pipefail
+          PY="$(bash .github/scripts/scipy_venv.sh)"
+          bash .github/scripts/functional.sh "${{ matrix.bin }}" testdata build/testout "$PY"
 
   vits-conformance:
-    name: VITS conformance (linux x86_64)
+    name: VITS conformance (${{ matrix.label }})
     # Reference lane: cmake/ctest `-L vits` (radius sweep, whole captures,
     # EFM gates, calibrated decodes). A separate job from functional because
-    # its output is a measurement table, not a log.
-    needs: linux
-    runs-on: ubuntu-22.04
+    # its output is a measurement table, not a log. Runs on both platforms;
+    # the Windows runner's report artifact has its own name.
+    needs: [windows, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux x86_64
+            slug: linux-x86_64
+            runner: ubuntu-22.04
+            bin: target/release/ld-decode
+            python: python3
+          - label: windows x86_64
+            slug: windows-x86_64
+            runner: windows-2022
+            bin: target/release/ld-decode.exe
+            python: python
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -297,11 +337,23 @@ jobs:
           toolchain: nightly-2026-10-29
 
       - name: Install C++ toolchain and FFmpeg
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential clang ffmpeg
           clang++ --version | head -1
           ffmpeg -version | head -1
+
+      - name: Install FFmpeg
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install ffmpeg --yes --no-progress
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            throw 'FFmpeg was not added to PATH'
+          }
+          ffmpeg -version | Select-Object -First 1
 
       - name: Install Python (for the analysis verifiers)
         uses: actions/setup-python@v5
@@ -309,26 +361,28 @@ jobs:
           python-version: '3.12'
 
       - name: Build release
-        run: cargo build --release --workspace
-
-      - name: Install analysis Python dependencies
         shell: bash
-        run: |
-          set -euo pipefail
-          PY="$(bash .github/scripts/scipy_venv.sh)"
-          echo "PY=$PY" >> "$GITHUB_ENV"
+        run: cargo build --release --workspace
 
       - name: Run the VITS conformance sweep
         shell: bash
-        run: bash .github/scripts/vits.sh target/release/ld-decode testdata build/testout "$PY"
+        # The pinned numpy/scipy venv is built in the same step as the run,
+        # so the interpreter path never crosses a step boundary.
+        run: |
+          set -euo pipefail
+          PY="$(bash .github/scripts/scipy_venv.sh)"
+          bash .github/scripts/vits.sh "${{ matrix.bin }}" testdata build/testout "$PY"
 
       # Written whether the sweep passed or failed: a red run is exactly when
-      # the measured values and the bands they missed are wanted.
+      # the measured values and the bands they missed are wanted. The summary
+      # needs only the standard library, so it uses the setup-python
+      # interpreter rather than the scipy venv built in the sweep step.
       - name: Summarise the measurements
         if: always()
         shell: bash
         run: |
           shopt -s nullglob
+          PY="${{ matrix.python }}"
           reports=(build/testout/*.conformance.json)
           if [ ${#reports[@]} -eq 0 ]; then
             echo "No VITS conformance reports were produced." \
@@ -350,7 +404,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: vits-conformance-reports
+          name: vits-conformance-reports-${{ matrix.slug }}
           path: |
             build/testout/*.conformance.json
             build/testout/calibrated/*.conformance.json

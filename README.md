@@ -277,18 +277,19 @@ LDF writer tests use `ffmpeg` when it is available and skip when it is missing.
 
 - `windows` and `linux`: release build, scipy golden verification/census, smoke
 test, and debug + release `cargo test`.
-- `functional` (Linux): `.github/scripts/functional.sh` ports the 8.0
-reference's non-VITS CTest lane against a pinned `happycube/ld-decode-testdata-ci`
-checkout (`8013c1a3`): decode/thread byte identity, CVBS verification, VITS
-identification/conformance, EFM quality, calibrated decode, raw input formats,
-a synthetic AC3 end-to-end decode and the CVBS verifier CLI failure paths. The
-reference's `differential_phase.py` pattern checks (they import Python
-`lddecode.metrics`), optional `decode-orc` round-trip and tests of the unported
-ld-cut/ld-compress/ld-lds tools are not ported.
-- `vits-conformance` (Linux): `.github/scripts/vits.sh` ports the reference's
-VITS lane (19 radius cuts, whole captures, EFM gates, `--calibration_frames 10`
-decodes), writes a Markdown table to the job summary with
-`analysis/vits_summary.py`, and uploads the `*.conformance.json` reports.
+- `functional` (Linux and Windows): `.github/scripts/functional.sh` ports the
+8.0 reference's non-VITS CTest lane against a pinned
+`happycube/ld-decode-testdata-ci` checkout (`8013c1a3`): decode/thread byte
+identity, CVBS verification, VITS identification/conformance, EFM quality,
+calibrated decode, raw input formats, a synthetic AC3 end-to-end decode and the
+CVBS verifier CLI failure paths. The reference's `differential_phase.py`
+pattern checks (they import Python `lddecode.metrics`), optional `decode-orc`
+round-trip and tests of the unported ld-cut/ld-compress/ld-lds tools are not
+ported.
+- `vits-conformance` (Linux and Windows): `.github/scripts/vits.sh` ports the
+reference's VITS lane (19 radius cuts, whole captures, EFM gates,
+`--calibration_frames 10` decodes), writes a Markdown table to the job summary
+with `analysis/vits_summary.py`, and uploads the `*.conformance.json` reports.
 
 `analysis/` holds the reference verifier scripts (copied from ld-decode 8.0;
 `efm_quality.py` imports the local `efm_score.py`). The jobs need `ffmpeg` and a
