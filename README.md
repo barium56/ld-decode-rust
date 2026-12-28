@@ -14,14 +14,14 @@ bug.
 
 The port decodes faster than the Python 8.0 reference and keeps
 byte-identical outputs (see [Verifying parity](#verifying-parity)). On a
-Ryzen 7 5800X3D (8 cores, 16 threads) with a Radeon RX 9070 XT, `-t 10`, an NTSC `.flac` capture and a PAL `.ldf` capture:
+Ryzen 7 5800X3D (8 cores, 16 threads) with a Radeon RX 9070 XT, `-t 10`, a NTSC GGV1069 and a PAL GGV1011:
 
 | Path | Output | NTSC | PAL |
 | --- | --- | --- | --- |
-| CPU | CVBS | ~44 frames/s | ~40 frames/s |
-| CPU | `--tbc` | ~44 frames/s | ~43 frames/s |
-| `--gpu` | CVBS | ~69 frames/s | ~57 frames/s |
-| `--gpu` | `--tbc` | ~65 frames/s | ~65 frames/s |
+| CPU | CVBS | ~54 frames/s | ~42 frames/s |
+| CPU | `--tbc` | ~53 frames/s | ~44- frames/s |
+| `--gpu` | CVBS | ~75 frames/s | ~40 frames/s |
+| `--gpu` | `--tbc` | ~73 frames/s | ~59 frames/s |
 
 The Python 8.0 reference runs at about 7-14 frames/s. Speed depends on
 the CPU, GPU, storage, thread count (`-t`) and input format.
