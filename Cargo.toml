@@ -9,7 +9,9 @@ resolver = "2"
 # of the 3.53.2 copy the crate ships. The Python 8.0 reference (bundled
 # CPython 3.12 / sqlite3.dll) writes 3.49.1's version number into the SQLite
 # file header; linking the same library version makes the database files
-# byte-identical.
+# byte-identical. rusqlite's `modern_sqlite` feature calls the 3.51 API
+# sqlite3_set_errmsg, so vendor/libsqlite3-sys backports that one function
+# from 3.53.2 into 3.49.1.
 [patch.crates-io]
 libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
 

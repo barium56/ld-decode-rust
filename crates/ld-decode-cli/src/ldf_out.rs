@@ -530,7 +530,7 @@ mod tests {
         }
         let dir = TempDir::new("test_ldf_s16");
         let input = dir.0.join("in.s16");
-        let samples: Vec<i16> = (0..4000)
+        let samples: Vec<i16> = (0..4000i64)
             .map(|i| (((i * 15485863) % 65536) as i32 - 32768) as i16)
             .collect();
         let mut raw = Vec::with_capacity(samples.len() * 2);
