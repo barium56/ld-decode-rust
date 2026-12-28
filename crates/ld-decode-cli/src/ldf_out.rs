@@ -580,9 +580,33 @@ mod tests {
             5000,
         );
         assert!(ok, "truncated write_input_ldf_file returned false");
+        // With no samples ffmpeg writes only the two header packets (the
+        // Ogg-FLAC identification packet and the FLAC comment block). Check
+        // the packets, not a fixed byte count: the size depends on the
+        // ffmpeg version's vendor string.
         let short_bytes = fs::read(&short).unwrap();
-        assert!(short_bytes.starts_with(b"OggS"));
-        assert_eq!(short_bytes.len(), 160, "empty Ogg-FLAC is the bare header");
+        let mut packets = ogg::PacketReader::new(std::io::Cursor::new(short_bytes));
+        let ident = packets
+            .read_packet()
+            .unwrap()
+            .expect("empty Ogg-FLAC has an identification packet");
+        assert!(
+            ident.data.starts_with(b"\x7fFLAC") && ident.data.windows(4).any(|w| w == b"fLaC"),
+            "first packet is not an Ogg-FLAC identification header"
+        );
+        let comment = packets
+            .read_packet()
+            .unwrap()
+            .expect("empty Ogg-FLAC has a comment packet");
+        assert_eq!(
+            comment.data.first().map(|b| b & 0x7f),
+            Some(4),
+            "second packet is not a FLAC comment block"
+        );
+        assert!(
+            packets.read_packet().unwrap().is_none(),
+            "a short read must not write audio packets"
+        );
 
         // Empty window: warning only, no output file created.
         let empty = dir.0.join("empty.ldf");
