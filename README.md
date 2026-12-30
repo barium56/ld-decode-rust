@@ -71,9 +71,64 @@ the CPU, GPU, storage, thread count (`-t`) and input format.
   fields, closes all outputs, finalizes the `.tbc.db` capture row and exits
   with status 1, like the reference `KeyboardInterrupt` path.
 
+## Downloads
+
+Every [release](https://github.com/barium56/ld-decode-rust/releases) has
+packages for Windows, Linux and macOS:
+
+| | x86_64 (Intel / AMD) | ARM64 |
+|---|---|---|
+| Windows | installer (`_setup.exe`), portable `.zip` | installer, portable `.zip` |
+| Linux | `.deb`, `.AppImage`, portable `.tar.gz` | `.deb`, `.AppImage`, portable `.tar.gz` |
+| macOS | `.dmg`, portable `.tar.gz` | `.dmg`, portable `.tar.gz` |
+
+Each package holds `ld-decode` and `ld-decode-update`. The Windows installer
+can add the program folder to `PATH`; the `.deb` puts both programs in
+`/usr/bin`. The `.zip`, the `.tar.gz` folders, the AppImage and the folder in
+the `.dmg` run from wherever you put them. `SHA256SUMS.txt` on the release page
+lists the SHA-256 of every file.
+
+The x86_64 Windows and Linux builds are the verified configuration (see
+[Platform support](#platform-support)); the x86_64 builds need a CPU with
+AVX2 and FMA. The macOS and ARM64 packages are built and smoke-tested by CI
+from the same sources.
+
+### Updating
+
+`ld-decode-update` checks the GitHub releases for a newer version, shows its
+release notes, downloads the file that matches the package you installed,
+checks its SHA-256 (against `SHA256SUMS.txt`, else GitHub's asset digest; it
+refuses a file it cannot check) and installs it:
+
+```bash
+ld-decode-update                  # check; in a terminal, offer to install
+ld-decode-update check            # only report (add --json for scripts)
+ld-decode-update install --yes    # install the newest release
+ld-decode-update skip 0.9.0       # stop offering one version
+ld-decode-update info             # what kind of package this copy is
+```
+
+On Windows the Start Menu has *Check for ld-decode updates*; the AppImage runs
+the updater as `./ld-decode-linux_<version>_<arch>.AppImage update`.
+
+| Package | How an update is installed |
+|---|---|
+| Windows installer | the new installer runs silently into the same folder, after a decode running from that folder has finished |
+| Windows `.zip` | the new files are copied over the folder, after a running decode has finished |
+| `.deb` | `apt-get install` of the new `.deb` (through `sudo`, or `pkexec` outside a terminal) |
+| AppImage | the AppImage file is replaced |
+| `.tar.gz` / `.dmg` folder | the files in the folder are replaced |
+
+Each package carries a small marker file, `ld-decode-package.json`, that tells
+the updater which package it is. A copy built from source has none: it can
+check for releases but does not install them. State (skipped versions, last
+check) is kept in `%APPDATA%\ld-decode-rust`, `~/Library/Application
+Support/ld-decode-rust` or `~/.config/ld-decode-rust`; `LD_DECODE_UPDATE_HOME`
+moves it.
+
 ## Quick start
 
-Supported on **Windows x86-64 and Linux x86-64**.
+Building from source is supported on **Windows x86-64 and Linux x86-64**.
 
 Prerequisites:
 
@@ -311,6 +366,13 @@ platform-independent or bit-exact ports of the reference math library:
   on the host C runtime revision.
 - Rust code builds with `target-cpu=x86-64-v3` on x86-64 only.
 
+The release workflow also builds macOS (x86_64 and Apple Silicon), Linux ARM64
+and Windows ARM64 packages from the same sources. They pass the release-profile
+`cargo test` and the smoke test, but their decode output has not been checked
+byte for byte against the reference the way the x86-64 builds are; on ARM64 the
+128-bit ducc0 build uses NEON instead of SSE2. See
+[docs/RELEASING.md](docs/RELEASING.md) for how releases are built.
+
 ## Why the code looks strange
 
 Every numeric path replicates what the reference's bundled libraries compute,
@@ -333,6 +395,7 @@ crates/ld-decode/       decoder library
   decode/               demod block, field pipeline, VITS, dropouts, EFM, audio, calibration, CVBS writer,
                         8.0 DSP stages (AC3-RF, RF echo, V4300D/audio spur cancel, PAL image cancel)
 crates/ld-decode-cli/   the `ld-decode` binary
+crates/ld-decode-update/ the `ld-decode-update` updater (release feed, SHA-256 check, per-package install)
   main.rs               argument parsing and window/refill loop
   reader.rs             input formats and seek behavior
   ldf_out.rs            `--RF_TBC` (`.tbc.ldf`) and `--write-test-ldf` writers
@@ -344,6 +407,8 @@ crates/ld-decode-cli/   the `ld-decode` binary
 vendor/ducc0/           vendored FFT library, built by build.rs
 vendor/ducc_ffi.cc      C shim (compiled once per engine)
 scripts/                Python reference generators and dev tools
+  release/              release notes generator
+packaging/              .deb / AppImage / Inno Setup / DMG scripts and the icon
 ```
 
 `build.rs` compiles ducc0 three times (baseline, AVX2, AVX2 without FP
