@@ -60,6 +60,7 @@ class Downloads(unittest.TestCase):
         self.assertIn(f"| Linux portable | [.tar.gz]({base}/ld-decode-linux_0.8.0_x86_64.tar.gz) · 25 MB |", text)
         self.assertIn(f"| macOS | [.dmg]({base}/ld-decode-macos_0.8.0_x86_64.dmg) · 7 MB |", text)
         self.assertIn("- ARM note.", text)
+        self.assertIn("[decode-orc](https://github.com/decode-orc/decode-orc)", text)
         self.assertIn(f"[SHA256SUMS.txt]({base}/SHA256SUMS.txt)", text)
         # A Windows zip must not land in the installer row, nor a macOS tar.gz in Linux's.
         self.assertEqual(text.count("_x86_64.zip"), 1)

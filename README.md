@@ -286,6 +286,12 @@ TBC mode (`--tbc`):
 
 8.0 does not produce `.tbc.json`.
 
+[decode-orc](https://github.com/decode-orc/decode-orc) reads the CVBS output
+(`.cvbs`, `.meta`, `.dropouts.meta`, the audio and the `.efm`). The `--tbc`
+output is the `.tbc` / `.tbc.db` format of
+[tbc-tools](https://github.com/harrypm/tbc-tools), which has no reader for the
+CVBS files yet.
+
 ## Verifying parity
 
 Compare `.tbc`, `.pcm`, `.efm`, `.cvbs`, `_audio_0.wav` (and `.prefm`)

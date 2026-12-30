@@ -157,6 +157,9 @@ def render_downloads(repo: str, tag: str, assets: dict[str, int], arm64_note: st
         "or later).",
         "- `.flac` and `.ldf` captures are read through `ffmpeg` when it is on the PATH, otherwise with the "
         "built-in FLAC decoder.",
+        "- The default CVBS output (`.cvbs`, `.meta`, audio, `.efm`) opens in "
+        "[decode-orc](https://github.com/decode-orc/decode-orc); `--tbc` writes the `.tbc` / `.tbc.db` "
+        "format of [tbc-tools](https://github.com/harrypm/tbc-tools).",
         "- Updating: run `ld-decode-update` (Windows: Start Menu > *Check for ld-decode updates*; AppImage: "
         "`./ld-decode-linux_…AppImage update`). It downloads the file for your package from this page, checks "
         "its SHA-256 and installs it.",
