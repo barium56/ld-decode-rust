@@ -1,46 +1,48 @@
 #!/bin/bash
-# Build ld-decode-macos_<version>_<x86_64|arm64>.dmg from a staged program folder.
+# Build ld-decode-macos_<version>_<x86_64|arm64>.dmg from the assembled app.
 #
-#   packaging/macos/build-dmg.sh <version> <arch> <stage-dir> <out-dir>
+#   packaging/macos/build-dmg.sh <version> <arch> <ld-decode-rust.app> <out-dir>
 #
-# The image holds an "ld-decode-rust" folder (ld-decode, ld-decode-update and
-# the package marker) and a README. The same folder ships as the .tar.gz that
-# ld-decode-update uses to update it.
+# The image holds ld-decode-rust.app (the window, ld-decode-gui, with ld-decode,
+# ld-decode-update and the package marker in Contents/MacOS), a link to
+# /Applications and a README. ld-decode-update updates the app from this DMG.
+# The command-line folder ships separately as ld-decode-macos_<v>_<arch>.tar.gz.
 set -euo pipefail
-VERSION="$1"; ARCH="$2"; STAGE="$3"; OUT="$4"
-test -x "$STAGE/ld-decode" || { echo "no ld-decode in $STAGE" >&2; exit 1; }
+VERSION="$1"; ARCH="$2"; APP="$3"; OUT="$4"
+test -x "$APP/Contents/MacOS/ld-decode" || { echo "no ld-decode in $APP" >&2; exit 1; }
+test -x "$APP/Contents/MacOS/ld-decode-gui" || { echo "no ld-decode-gui in $APP" >&2; exit 1; }
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 ROOTDIR="$WORK/dmg"
-mkdir -p "$ROOTDIR/ld-decode-rust"
-cp -a "$STAGE"/. "$ROOTDIR/ld-decode-rust/"
+mkdir -p "$ROOTDIR"
+ditto "$APP" "$ROOTDIR/ld-decode-rust.app"
+ln -s /Applications "$ROOTDIR/Applications"
 cat > "$ROOTDIR/README.txt" <<EOF
 ld-decode-rust $VERSION for macOS ($ARCH)
 
-ld-decode is a command-line program. Copy the "ld-decode-rust" folder
-somewhere permanent (for example your home folder or /Applications), then in
-Terminal:
+Drag ld-decode-rust.app to Applications and open it: the window picks a
+capture, sets the common options and runs ld-decode.
 
-    ~/ld-decode-rust/ld-decode --help
+The first start of a downloaded copy may be blocked by Gatekeeper (the app is
+ad-hoc signed, not notarised). Open it with right-click > Open, allow it in
+System Settings > Privacy & Security, or clear the download flag once:
 
-To run it as plain "ld-decode", add the folder to your PATH, e.g. in ~/.zshrc:
+    xattr -dr com.apple.quarantine /Applications/ld-decode-rust.app
 
-    export PATH="\$HOME/ld-decode-rust:\$PATH"
+The command-line programs are inside the app:
 
-The first start of a downloaded copy may be blocked by Gatekeeper (the
-binaries are ad-hoc signed, not notarised). Allow it in System Settings >
-Privacy & Security, or clear the download flag once:
+    /Applications/ld-decode-rust.app/Contents/MacOS/ld-decode --help
 
-    xattr -dr com.apple.quarantine ~/ld-decode-rust
+(or use ld-decode-macos_${VERSION}_${ARCH}.tar.gz, the same programs as a
+plain folder).
 
 .flac/.ldf captures are read through ffmpeg when it is on the PATH, otherwise
 with the built-in FLAC decoder.
 
-Updates: ld-decode-update checks GitHub for a newer release and replaces the
-files in this folder:
+Updates: Update > Check for Updates in the window, or
 
-    ~/ld-decode-rust/ld-decode-update
+    /Applications/ld-decode-rust.app/Contents/MacOS/ld-decode-update
 
 https://github.com/barium56/ld-decode-rust
 EOF

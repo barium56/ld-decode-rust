@@ -1,0 +1,109 @@
+# ld-decode-gui and its build (PyInstaller), for Python 3.12 on Windows, Linux and
+# macOS, x86_64 and ARM64. Every file is pinned by SHA-256:
+#
+#     python -m pip install --require-hashes -r gui/requirements.txt
+#
+# PyQt6 6.11 is the last set PyInstaller bundles cleanly on macOS: the 6.12 Qt
+# wheels carry a framework layout that breaks its app bundles (seen in
+# tape-decode-rust-gui). The Linux ARM64 Qt wheels need glibc 2.39, the x86_64
+# ones glibc 2.34.
+#
+# Made with: uv pip compile --universal --python-version 3.12 --generate-hashes
+#   from PyQt6==6.11.0, PyQt6-Qt6==6.11.2, pyinstaller==6.22.3
+
+altgraph==0.17.5 \
+    --hash=sha256:c87b395dd12fabde9c99573a9749d67da8d29ef9de0125c7f536699b4a9bc9e7 \
+    --hash=sha256:f3a22400bce1b0c701683820ac4f3b159cd301acab067c51c653e06961600597
+    # via
+    #   macholib
+    #   pyinstaller
+macholib==1.16.4 ; sys_platform == 'darwin' \
+    --hash=sha256:da1a3fa8266e30f0ce7e97c6a54eefaae8edd1e5f86f3eb8b95457cae90265ea \
+    --hash=sha256:f408c93ab2e995cd2c46e34fe328b130404be143469e41bc366c807448979362
+    # via pyinstaller
+packaging==26.4 \
+    --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2 \
+    --hash=sha256:c4b671c41ddb9bf26e543c37723610d28fb6bf7affc4da17cf048d419d2c062a
+    # via
+    #   pyinstaller
+    #   pyinstaller-hooks-contrib
+pefile==2024.8.26 ; sys_platform == 'win32' \
+    --hash=sha256:3ff6c5d8b43e8c37bb6e6dd5085658d658a7a0bdcd20b6a07b1fcfc1c4e9d632 \
+    --hash=sha256:76f8b485dcd3b1bb8166f1128d395fa3d87af26360c2358fb75b80019b957c6f
+    # via pyinstaller
+pyinstaller==6.22.3 \
+    --hash=sha256:020d4fe0627f5c73dfbcfad1a6578ef354d5fe4bdccd9d8e5a615528f5a45d2b \
+    --hash=sha256:052f4a1cd4f81092ccb7a18fe8ebc9ecf832a5917317e39fb3775af4e959b253 \
+    --hash=sha256:05eb2f5615503e72939a7224d68b4aff572c6b0438ee4a17d0a4b481f399362d \
+    --hash=sha256:312da84b4b31ab9750066a823734c11b7c68757fdd67c9f038bf19c330a954e4 \
+    --hash=sha256:31df3cc4261e804a53d358b7897c293ec8b88b167a7cca06c78018085c855f97 \
+    --hash=sha256:451a4ae14b719365bf1a2f0a99dae7b3463060061c3a394c70d5264cfb439528 \
+    --hash=sha256:46a3e30a118341a1ec20667a5a95aa7e0aa8c4fa129893c0151b3eb3f801a722 \
+    --hash=sha256:500bd58c7bf7e584a8435adccbd763a0b918d5c12b08d74ff50fd79b2915458b \
+    --hash=sha256:9e4f7bd64b2103f14b4a6240fb9155e9fe7bc61391b4043bbddb7d3ebc8ab0fa \
+    --hash=sha256:a2b6fc26601e8c2596c3d54981566934a3382e85d05d0fe91b55b6a8dcc6b282 \
+    --hash=sha256:ea240b5dfa831ff673c97505eee0ec24670bccf71396c83109440348944c83d0 \
+    --hash=sha256:f82d0fb89f21c3ed6f482ee16f341bc59e8a31dbabb9bae9ef04e53ade4dc0d9
+    # via -r requirements.in
+pyinstaller-hooks-contrib==2026.11 \
+    --hash=sha256:20709535dc4e30d19b1767097ce622f40e12c3112b88d084a1289d01f1183f1b \
+    --hash=sha256:f7e95f6fccc8a7120464fb3cd2bcaad8e89009665290cedb1e72231fc0314de8
+    # via pyinstaller
+pyqt6==6.11.0 \
+    --hash=sha256:0734959955adde095af9a074213a7f73386d1bbbddfc27346b4c0621641a692e \
+    --hash=sha256:45dd60aa69976de1918b5ced6b4e7b6a25abd2a919ecef5fd5826ecc76718889 \
+    --hash=sha256:8555277989fa7d114cb3c3443fd261d566909f7268ceedd41d93a5f02d37ec05 \
+    --hash=sha256:b6324e3501b19b4292c7a55b1f22e82d3e80e519e383ce4fe79b4a754c6f0288 \
+    --hash=sha256:bd11b459c54dca068e988a42cf838303334f0d441b9d16d92ae6719fcb5ac6ba \
+    --hash=sha256:f7100bc7f72b12581ec479a733f4ad11b8002668e6786e8a445ab6f4d1c743d4
+    # via -r requirements.in
+pyqt6-qt6==6.11.2 \
+    --hash=sha256:2c38ee8b797c0d7f327afef4cfbb97c73676954ef2d1d503779d62c982bf5a66 \
+    --hash=sha256:4b424ed1babbef07133eb2a4174c56c848d518767bca8e759aca2c8c9c313636 \
+    --hash=sha256:4f21ff2ffaacfb8a8df6ab1d619d0da7aa4e808e86f41b6daa1a7bff9c0d6eab \
+    --hash=sha256:6a4372baa674ca91de5caf31f241b0660fd3da90fe27fefed9a7a459e630ea89 \
+    --hash=sha256:8c49432936681f325f2925f20ceef35b8fb7599e0c3e63e76d6e50397354ee1f \
+    --hash=sha256:da7d747ad917f044d841ff834f17d2c50a0cc5d0e3b16479d8662544207d0567
+    # via
+    #   -r requirements.in
+    #   pyqt6
+pyqt6-sip==13.13.2 \
+    --hash=sha256:0dc243ede269ae7786002e98a647a823ae82c64fda0948491696ab1f69ea3d9e \
+    --hash=sha256:19466c558247311419a809acba171fe946c55972991c476952039312cc643814 \
+    --hash=sha256:1adf95358811549233140c56c80c63150df03b334360007b03809a60e4df8e18 \
+    --hash=sha256:205b2672bd068194719f759ef7c9ec09db0e072c38cc09af61365565fe04005d \
+    --hash=sha256:25528cc3525d982f27dca09f0101186effd6a94901e4263baeee9c579a6a48f9 \
+    --hash=sha256:25d5d1e34d8e1507b530638210e33ac88890e25949095b4dcb5b0fbabcdd4e22 \
+    --hash=sha256:3559f05fe14b714a1f1fd2c960070a1f5a41ddbb63c1a2a041461b8b878bc7e4 \
+    --hash=sha256:487d0f81b9c99a7742506dd7d0c0803fdc9784d35e0ee10f034ffb4a1b03a34c \
+    --hash=sha256:4bb7e1f9c1284cd1ad90ac5fb0f2561b89eca951d980f6228e7948d29da10e6b \
+    --hash=sha256:51684cb3297efb3463a8e63eff06b604ac2d689a081bb3486e6ad75c86a411cd \
+    --hash=sha256:5204b76d8b8dced78b6898e0471d2c5fd2cfd1535acff367eddf05883c36b005 \
+    --hash=sha256:561afdb6fe64f98f10eefcb7539c18e52de7d671c0861a39153ee0ae1cac00b5 \
+    --hash=sha256:654b3d033af6b2d4eb7db1be331d7d2f335f79a2000f42df1f3e44fc73218d6d \
+    --hash=sha256:74f021df9752270f857517aa09cebcd0b8770d6b69ecc53cf9eec5fe4abb485a \
+    --hash=sha256:77d70f281817dbad6de095aead2d5758dbc8f09656d222bc17352c6b5c94e3bf \
+    --hash=sha256:85259048fd03031327bcb4fffe5673c4ef4fa20ba046154db3367e89a53a97b4 \
+    --hash=sha256:8d384139672babf71be4c8ce071d343124e74dc8dc2820b4997bae21f1320566 \
+    --hash=sha256:a71f0dee08c8a89399bb7c1573de04a54a8c72eeef14cc21385b8a3c11976efa \
+    --hash=sha256:a8a8467f10eee35b51c652e47477ad6faeb6426374c11a4beb824197c3fcc081 \
+    --hash=sha256:b07eec5d3e2bdbda0288d4f42252b549a17f64d1ac0a706f636c88cc963103e3 \
+    --hash=sha256:bc0bac5fb68aeccea9bb5c61e638e4669567cd34ebbb5167fac8614b12fa3c7c \
+    --hash=sha256:c28e2b4a3e37472d87a192c610f0c48fb7bd6d55c035bc2dc3113b61049085ed \
+    --hash=sha256:c5ecf79163953093fdc846dcf8657705b50df207fbac063067e3da0f7002b9fd \
+    --hash=sha256:d19963144eefad83a88b30c70962e22438989190cce772043e213df45bf5330d \
+    --hash=sha256:f0b24d6b32a085c15cebebff5081eb2f0e40c152f86109bb55bd55f803a2c9ba \
+    --hash=sha256:f3b15a7d144164aba404e661811b198a0ab515803b334a91dbf7bb1ede8c5136 \
+    --hash=sha256:f5b0235589a126f51d2f40f7b33daaebd9c13ca748475c69c5d105c4e9ea2bae \
+    --hash=sha256:f7af6287d1453885b3ba7019bf7b5fa608fbccb091543ff1e3a9790184958d7c \
+    --hash=sha256:fae425cfe72062951717a72b7ee75c6cb79dd2150f2ff860d6304b13630da045 \
+    --hash=sha256:fce2c29a26686b2b0b5d3c2580dfff04590a326a350ab4a5867bbbacc4b85f28
+    # via pyqt6
+pywin32-ctypes==0.2.3 ; sys_platform == 'win32' \
+    --hash=sha256:8a1513379d709975552d202d942d9837758905c8d01eb82b8bcc30918929e7b8 \
+    --hash=sha256:d162dc04946d704503b2edc4d55f3dba5c1d539ead017afa00142c38b9885755
+    # via pyinstaller
+setuptools==84.2.1 \
+    --hash=sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc \
+    --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
+    # via pyinstaller

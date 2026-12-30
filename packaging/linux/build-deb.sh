@@ -3,9 +3,10 @@
 #
 #   packaging/linux/build-deb.sh <version> <deb-arch> <stage-dir> <out-dir>
 #
-# <stage-dir> holds ld-decode and ld-decode-update. The package installs them to
-# /usr/lib/ld-decode-rust with /usr/bin symlinks, and a package marker that
-# tells ld-decode-update to update through the .deb.
+# <stage-dir> holds ld-decode, ld-decode-update and the window, ld-decode-gui
+# (with its _internal folder). The package installs them to
+# /usr/lib/ld-decode-rust with /usr/bin symlinks, a menu entry for the window,
+# and a package marker that tells ld-decode-update to update through the .deb.
 set -eu
 VERSION="$1"; ARCH="$2"; STAGE="$3"; OUT="$4"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -30,11 +31,17 @@ printf '{"version": "%s", "package": "deb", "arch": "%s", "releases_api": "%s"}\
   "$VERSION" "$REL_ARCH" "${RELEASES_API:-https://api.github.com/repos/barium56/ld-decode-rust/releases}" \
   > "$LIB/ld-decode-package.json"
 chmod -R u=rwX,go=rX "$LIB"
-for tool in ld-decode ld-decode-update; do
+for tool in ld-decode ld-decode-update ld-decode-gui; do
+  [ -e "$LIB/$tool" ] || continue
   ln -s "../lib/ld-decode-rust/$tool" "$PKG/usr/bin/$tool"
 done
 install -Dm644 "$ROOT/packaging/icons/ld-decode-rust.png" \
   "$PKG/usr/share/icons/hicolor/256x256/apps/ld-decode-rust.png"
+if [ -x "$LIB/ld-decode-gui" ]; then
+  install -Dm644 "$ROOT/packaging/linux/ld-decode-rust.desktop" \
+    "$PKG/usr/share/applications/ld-decode-rust.desktop"
+  sed -i 's#^Exec=.*#Exec=/usr/bin/ld-decode-gui %f#' "$PKG/usr/share/applications/ld-decode-rust.desktop"
+fi
 install -m644 "$ROOT/README.md" "$PKG/usr/share/doc/ld-decode-rust/README.md"
 cat > "$PKG/usr/share/doc/ld-decode-rust/copyright" <<'EOF'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
@@ -48,9 +55,11 @@ License: GPL-3.0-or-later
  License version 3 is in /usr/share/common-licenses/GPL-3.
 EOF
 
-# The oldest glibc the binaries need, read from their symbol versions.
-GLIBC="$(objdump -T "$LIB/ld-decode" "$LIB/ld-decode-update" 2>/dev/null \
-  | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)"
+# The glibc the package needs: the newest symbol version any of its ELF files
+# (the programs, and the GUI's bundled Python and Qt) asks for.
+GLIBC="$(find "$LIB" -type f \( -perm -u+x -o -name '*.so*' \) -exec sh -c \
+    'head -c 4 "$1" | grep -q "ELF" && objdump -T "$1" 2>/dev/null' _ {} \; \
+  | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)"
 DEPENDS="libgcc-s1, libstdc++6"
 [ -n "$GLIBC" ] && DEPENDS="libc6 (>= $GLIBC), $DEPENDS"
 SIZE="$(du -sk "$PKG/usr" | cut -f1)"
@@ -70,7 +79,9 @@ Homepage: https://github.com/barium56/ld-decode-rust
 Description: LaserDisc RF decoder (Rust port of ld-decode 8.0)
  ld-decode decodes LaserDisc RF captures (Domesday Duplicator and similar) to
  CVBS or TBC files, byte-identical to the Python ld-decode 8.0 reference.
- ld-decode-update checks GitHub for new releases and installs them.
+ ld-decode-gui is a window for it: pick a capture, set the common options and
+ follow the decode. ld-decode-update checks GitHub for new releases and
+ installs them.
 EOF
 cat > "$PKG/DEBIAN/postinst" <<'EOF'
 #!/bin/sh

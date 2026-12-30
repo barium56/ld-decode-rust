@@ -2,7 +2,8 @@
 ;
 ;   iscc /DAppVersion=0.8.0 /DArch=x86_64 /DSourceDir=<stage> /DOutDir=<out> /DReleasesApi=<url> packaging\windows\ld-decode.iss
 ;
-; Installs ld-decode.exe and ld-decode-update.exe, optionally adds the folder
+; Installs ld-decode.exe, ld-decode-update.exe and the window (ld-decode-gui.exe
+; with its _internal folder) with a Start Menu entry, optionally adds the folder
 ; to PATH, and writes the package marker that makes ld-decode-update update
 ; through this installer (silently, see crates/ld-decode-update/src/install.rs).
 #ifndef AppVersion
@@ -53,6 +54,12 @@ ArchitecturesInstallIn64BitMode=x64compatible
 
 [Tasks]
 Name: "addtopath"; Description: "Add ld-decode to the PATH (Command Prompt and PowerShell)"
+Name: "desktopicon"; Description: "Desktop icon for the ld-decode-rust window"; Flags: unchecked
+
+[InstallDelete]
+; The GUI's Python and Qt files of the version being replaced: files a newer
+; build no longer has would stay behind otherwise.
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 Source: "{#SourceDir}\*"; Excludes: "ld-decode-package.json"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -63,9 +70,15 @@ Source: "..\icons\ld-decode-rust.ico"; DestDir: "{app}"; Flags: ignoreversion
 Type: files; Name: "{app}\ld-decode-package.json"
 
 [Icons]
+; The AppUserModelID is the one ld-decode-gui sets, so a pinned taskbar entry keeps its icon.
+Name: "{group}\ld-decode-rust"; Filename: "{app}\ld-decode-gui.exe"; WorkingDir: "{userdocs}"; AppUserModelID: "ld-decode-rust.gui"
+Name: "{autodesktop}\ld-decode-rust"; Filename: "{app}\ld-decode-gui.exe"; WorkingDir: "{userdocs}"; AppUserModelID: "ld-decode-rust.gui"; Tasks: desktopicon
 Name: "{group}\ld-decode Command Prompt"; Filename: "{cmd}"; Parameters: "/K ""set ""PATH={app};%PATH%"" && ld-decode --help"""; WorkingDir: "{userdocs}"; IconFilename: "{app}\ld-decode-rust.ico"
 Name: "{group}\Check for ld-decode updates"; Filename: "{app}\ld-decode-update.exe"; Parameters: "--pause"; IconFilename: "{app}\ld-decode-rust.ico"
 Name: "{group}\Uninstall ld-decode-rust"; Filename: "{uninstallexe}"
+
+[Run]
+Filename: "{app}\ld-decode-gui.exe"; Description: "Open ld-decode-rust"; Flags: postinstall nowait skipifsilent
 
 [Code]
 const

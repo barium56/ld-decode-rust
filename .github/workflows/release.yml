@@ -15,8 +15,10 @@ name: "Build and release binary"
 #
 # Every package holds `ld-decode`, `ld-decode-update` and a package marker
 # (`ld-decode-package.json`) that tells the updater which of these files
-# updates it (crates/ld-decode-update). The portable archives keep the flat
-# layout of earlier releases: the programs sit at the top of the archive.
+# updates it (crates/ld-decode-update). All but the macOS .tar.gz also hold the
+# window, `ld-decode-gui` (gui/, PyQt6, bundled by PyInstaller in the `gui`
+# job; on macOS it is ld-decode-rust.app in the DMG). The portable archives
+# keep the flat layout of earlier releases: the programs sit at the top.
 #
 # The release notes come from scripts/release/generate_release_notes.py: a
 # Downloads table, docs/release-notes/<tag>.md when it exists, the commits
@@ -62,8 +64,142 @@ env:
   RUST_TOOLCHAIN: ${{ github.event.inputs.toolchain || 'nightly-2026-10-29' }}
 
 jobs:
+  gui:
+    name: GUI (${{ matrix.os }} ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.arch == 'arm64' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows, arch: x86_64, runner: windows-2022, python_arch: x64 }
+          - { os: windows, arch: arm64, runner: windows-11-arm, python_arch: arm64 }
+          - { os: linux, arch: x86_64, runner: ubuntu-22.04, python_arch: x64 }
+          # PyQt6's Linux ARM64 wheels need glibc 2.39. The decoder itself is
+          # still built on Ubuntu 22.04 (the linux job), so the command line
+          # keeps the glibc 2.35 floor.
+          - { os: linux, arch: arm64, runner: ubuntu-24.04-arm, python_arch: arm64 }
+          - { os: macos, arch: x86_64, runner: macos-15-intel, python_arch: x64 }
+          - { os: macos, arch: arm64, runner: macos-15, python_arch: arm64 }
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve build version
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG_INPUT: ${{ github.event.inputs.release_tag }}
+        run: bash .github/scripts/release-version.sh
+
+      - name: Install Rust toolchain (for ld-decode-update, which the GUI tests drive)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.python_arch }}
+
+      - name: Install Qt's X11 and GL libraries (collected into the bundle)
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libegl1 libgl1 libglvnd0 libglx0 libopengl0 libfontconfig1 libfreetype6 libdbus-1-3 \
+            libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render0 libxcb-render-util0 libxcb-shape0 \
+            libxcb-shm0 libxcb-sync1 libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1
+
+      - name: Install the GUI packages (pinned by SHA-256)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade --require-hashes -r gui/requirements.txt
+          python -c "from PyQt6.QtCore import PYQT_VERSION_STR, qVersion; print('PyQt', PYQT_VERSION_STR, 'Qt', qVersion())"
+
+      - name: Build ld-decode-update
+        shell: bash
+        run: cargo build --release -p ld-decode-update
+
+      - name: Test the GUI
+        shell: bash
+        run: python -m unittest discover -s gui/tests -v
+
+      - name: Build the GUI bundle
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python gui/build_gui.py --dist dist/gui --version "$VERSION"
+
+      - name: Self-test the bundle (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # A host Qt must not leak in: neither through the environment nor
+          # through Qt DLLs lying next to the program.
+          $hostPlugins = Join-Path $env:RUNNER_TEMP 'host-qt\plugins'
+          New-Item -ItemType Directory -Force -Path (Join-Path $hostPlugins 'platforms') | Out-Null
+          $env:QT_PLUGIN_PATH = $hostPlugins
+          $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $hostPlugins 'platforms'
+          $dir = 'dist\gui\ld-decode-gui'
+          $foreign = 'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll' | ForEach-Object { Join-Path $dir $_ }
+          $foreign | ForEach-Object { Set-Content -Path $_ -Value 'not the bundled Qt' }
+          $report = Join-Path $env:RUNNER_TEMP 'gui-selftest.txt'
+          try {
+            $p = Start-Process -FilePath "$dir\ld-decode-gui.exe" -ArgumentList '--selftest-bundle', '--selftest-report', "`"$report`"" -Wait -PassThru
+          } finally {
+            $foreign | Remove-Item -Force
+          }
+          Get-Content $report
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Path $report -Pattern 'SELFTEST OK' -Quiet)) { throw "selftest exited $($p.ExitCode)" }
+
+      - name: Self-test the bundle (Linux, macOS)
+        if: matrix.os != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/host-qt/plugins/platforms"
+          export QT_PLUGIN_PATH="$RUNNER_TEMP/host-qt/plugins"
+          export QT_QPA_PLATFORM_PLUGIN_PATH="$RUNNER_TEMP/host-qt/plugins/platforms"
+          if [ "${{ matrix.os }}" = macos ]; then
+            GUI=dist/gui/ld-decode-rust.app/Contents/MacOS/ld-decode-gui
+            codesign --verify --deep --strict dist/gui/ld-decode-rust.app
+            QTCORE="$(find dist/gui/ld-decode-rust.app -name QtCore -type f | head -1)"
+            echo "QtCore: $QTCORE"; otool -l "$QTCORE" | grep -A4 LC_BUILD_VERSION | grep -E 'minos|sdk' || true
+          else
+            GUI=dist/gui/ld-decode-gui/ld-decode-gui
+            echo "glibc the bundle needs: $(find dist/gui -type f -name '*.so*' -o -type f -perm -u+x | xargs objdump -T 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
+          fi
+          "$GUI" --selftest-bundle --selftest-report "$RUNNER_TEMP/gui-selftest.txt"
+          grep -q 'SELFTEST OK' "$RUNNER_TEMP/gui-selftest.txt"
+
+      - name: Pack the bundle (tar keeps permissions and the app's symlinks)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -cf gui-bundle.tar -C dist/gui .
+          ls -l gui-bundle.tar
+
+      - name: Upload the bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: gui-bundle-${{ matrix.os }}-${{ matrix.arch }}
+          path: gui-bundle.tar
+          if-no-files-found: error
+          retention-days: 7
+
   windows:
     name: Windows (${{ matrix.arch }})
+    needs: gui
     runs-on: ${{ matrix.runner }}
     continue-on-error: ${{ matrix.arch == 'arm64' }}
     strategy:
@@ -150,6 +286,28 @@ jobs:
             throw "the staged updater does not see a portable Windows package of $env:VERSION"
           }
 
+      - name: Download the GUI bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: gui-bundle-windows-${{ matrix.arch }}
+          path: dist/gui-bundle
+
+      - name: Add the window (ld-decode-gui) and self-test it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $unpack = 'dist\gui-unpacked'
+          if (Test-Path $unpack) { Remove-Item $unpack -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $unpack | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf dist/gui-bundle/gui-bundle.tar -C dist/gui-unpacked
+          if ($LASTEXITCODE -ne 0) { throw "tar exited $LASTEXITCODE" }
+          Get-ChildItem "$unpack\ld-decode-gui" -Force | Move-Item -Destination dist\stage
+          $report = Join-Path $env:RUNNER_TEMP 'gui-selftest.txt'
+          $p = Start-Process -FilePath 'dist\stage\ld-decode-gui.exe' -Wait -PassThru `
+            -ArgumentList '--selftest', '--selftest-report', "`"$report`""
+          Get-Content $report
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Path $report -Pattern 'SELFTEST OK' -Quiet)) { throw "selftest exited $($p.ExitCode)" }
+
       - name: Package portable ZIP
         shell: pwsh
         env:
@@ -166,12 +324,62 @@ jobs:
           } finally {
             $archive.Dispose()
           }
-          $names
-          $want = @('ld-decode.exe', 'ld-decode-update.exe', 'ld-decode-package.json')
-          if (Compare-Object ($names | Sort-Object) ($want | Sort-Object)) {
-            throw "unexpected ZIP entries: $($names -join ', ')"
+          # Entries must use '/': other unzip tools make no folders from '\'.
+          $bad = @($names | Where-Object { $_.Contains('\') })
+          if ($bad) { throw "ZIP entries with backslashes: $($bad[0..2] -join ', ')" }
+          $top = @($names | ForEach-Object { $_.Split('/')[0] } | Sort-Object -Unique)
+          $top
+          "$($names.Count) entries"
+          $want = @('_internal', 'ld-decode-gui.exe', 'ld-decode-package.json', 'ld-decode-update.exe', 'ld-decode.exe')
+          if (Compare-Object $top ($want | Sort-Object)) {
+            throw "unexpected ZIP top level: $($top -join ', ')"
           }
           Get-Item $zip | Format-List Name, Length
+
+      - name: Update an older portable copy to this ZIP (the updater's helper)
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # An "older" portable folder: this build's updater, a 0.0.1 marker
+          # whose feed is a local file, and a file of the user's.
+          $root = Join-Path $env:RUNNER_TEMP 'update-test'
+          if (Test-Path $root) { Remove-Item $root -Recurse -Force }
+          $old = Join-Path $root 'old'; $rel = Join-Path $root 'release'
+          New-Item -ItemType Directory -Force -Path $old, $rel | Out-Null
+          $zip = "ld-decode-windows_$($env:VERSION)_${{ matrix.arch }}.zip"
+          Copy-Item $zip $rel
+          Copy-Item 'dist\stage\ld-decode-update.exe' $old
+          Set-Content (Join-Path $old 'my-notes.txt') 'mine'
+          $feed = Join-Path $rel 'feed.json'
+          @{ version = '0.0.1'; package = 'windows-zip'; arch = '${{ matrix.arch }}'; releases_api = ([Uri]$feed).AbsoluteUri } |
+            ConvertTo-Json -Compress | Set-Content (Join-Path $old 'ld-decode-package.json')
+          $hash = (Get-FileHash (Join-Path $rel $zip) -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Set-Content (Join-Path $rel 'SHA256SUMS.txt')
+          $asset = { param($name) @{ name = $name; size = (Get-Item (Join-Path $rel $name)).Length; browser_download_url = ([Uri](Join-Path $rel $name)).AbsoluteUri } }
+          ConvertTo-Json -Depth 5 -InputObject @(@{
+            tag_name = "v$($env:VERSION)"; name = "ld-decode-rust v$($env:VERSION)"; draft = $false; prerelease = $false
+            html_url = 'https://example.invalid/release'; published_at = '2026-12-30T10:00:00Z'; body = 'test release'
+            assets = @((& $asset $zip), (& $asset 'SHA256SUMS.txt'))
+          }) | Set-Content $feed
+          $env:LD_DECODE_UPDATE_HOME = Join-Path $root 'home'
+          Remove-Item Env:LD_DECODE_UPDATE_URL -ErrorAction SilentlyContinue
+          & "$old\ld-decode-update.exe" install --yes --version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw "ld-decode-update install exited $LASTEXITCODE" }
+          # The helper installs once the updater has exited.
+          $deadline = (Get-Date).AddMinutes(10)
+          do {
+            Start-Sleep -Seconds 3
+            $marker = Get-Content (Join-Path $old 'ld-decode-package.json') -Raw | ConvertFrom-Json
+          } while ($marker.version -ne $env:VERSION -and (Get-Date) -lt $deadline)
+          Get-ChildItem (Join-Path $env:LD_DECODE_UPDATE_HOME '*') -Recurse -Filter install.log | ForEach-Object { Get-Content $_.FullName }
+          if ($marker.version -ne $env:VERSION) { throw "the helper did not install $($env:VERSION) (marker: $($marker.version))" }
+          foreach ($f in 'ld-decode.exe', 'ld-decode-gui.exe', '_internal', 'my-notes.txt') {
+            if (-not (Test-Path (Join-Path $old $f))) { throw "$f missing after the update" }
+          }
+          & "$old\ld-decode.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'the updated ld-decode does not run' }
 
       - name: Build installer
         shell: pwsh
@@ -209,11 +417,19 @@ jobs:
           if ($info.package -ne 'windows-setup' -or -not $info.can_install) { throw 'installed copy is not seen as installed' }
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
           if (-not ($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $dir.TrimEnd('\') })) { throw 'install folder not added to PATH' }
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'ld-decode-rust\ld-decode-rust.lnk'
+          if (-not (Test-Path $shortcut)) { throw "no Start Menu entry for the window ($shortcut)" }
+          $report = Join-Path $env:RUNNER_TEMP 'gui-installed-selftest.txt'
+          $p = Start-Process -FilePath "$dir\ld-decode-gui.exe" -Wait -PassThru -ArgumentList '--selftest', '--selftest-report', "`"$report`""
+          Get-Content $report
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Path $report -Pattern 'package windows-setup' -Quiet)) { throw "installed GUI selftest exited $($p.ExitCode)" }
           $p = Start-Process -FilePath "$dir\unins000.exe" -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
           if ($p.ExitCode -ne 0) { throw "uninstall exited $($p.ExitCode)" }
           # The uninstaller removes itself shortly after it returns.
           Start-Sleep -Seconds 5
           if (Test-Path "$dir\ld-decode.exe") { throw 'uninstall left ld-decode.exe behind' }
+          if (Test-Path "$dir\_internal") { throw 'uninstall left the GUI files behind' }
+          if (Test-Path $shortcut) { throw 'uninstall left the Start Menu entry behind' }
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
           if ($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $dir.TrimEnd('\') }) { throw 'uninstall left the folder on PATH' }
           'installer OK'
@@ -229,6 +445,7 @@ jobs:
 
   linux:
     name: Linux (${{ matrix.arch }})
+    needs: gui
     runs-on: ${{ matrix.runner }}
     continue-on-error: ${{ matrix.arch == 'arm64' }}
     strategy:
@@ -263,10 +480,13 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
 
-      - name: Install C++ toolchain, FFmpeg and packaging tools
+      - name: Install C++ toolchain, FFmpeg, packaging tools and Qt's X11 libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential clang ffmpeg dpkg-dev binutils curl ca-certificates file
+          sudo apt-get install -y --no-install-recommends build-essential clang ffmpeg dpkg-dev binutils curl ca-certificates file \
+            libegl1 libgl1 libglvnd0 libglx0 libopengl0 libfontconfig1 libfreetype6 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1
           clang++ --version | head -1
 
       - name: Build release
@@ -303,17 +523,42 @@ jobs:
           assert info["current"] == os.environ["VERSION"], info
           EOF
 
+      - name: Download the GUI bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: gui-bundle-linux-${{ matrix.arch }}
+          path: dist/gui-bundle
+
+      - name: Add the window (ld-decode-gui)
+        run: |
+          set -euo pipefail
+          mkdir -p dist/gui-unpacked
+          tar -xf dist/gui-bundle/gui-bundle.tar -C dist/gui-unpacked
+          cp -a dist/gui-unpacked/ld-decode-gui/. dist/stage/
+          test -x dist/stage/ld-decode-gui && test -d dist/stage/_internal
+
+      - name: Self-test the window in the program folder
+        # The ARM64 GUI needs glibc 2.38 (PyQt6's Qt); this runner has 2.35.
+        # The linux-arm64-packages job runs it from the packages on 24.04.
+        if: matrix.arch == 'x86_64'
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          dist/stage/ld-decode-gui --selftest | tee /tmp/gui-selftest.txt
+          grep -q 'package linux-folder' /tmp/gui-selftest.txt
+
       - name: Package portable tar.gz
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           ARCHIVE="ld-decode-linux_${VERSION}_${{ matrix.arch }}.tar.gz"
-          tar -czf "$ARCHIVE" -C dist/stage ld-decode ld-decode-update ld-decode-package.json
-          ENTRIES="$(tar -tzf "$ARCHIVE" | sort | tr '\n' ' ')"
-          echo "$ENTRIES"
-          [ "$ENTRIES" = "ld-decode ld-decode-package.json ld-decode-update " ] || {
-            echo "unexpected entries in $ARCHIVE: $ENTRIES" >&2; exit 1; }
+          tar -czf "$ARCHIVE" -C dist/stage ld-decode ld-decode-update ld-decode-gui _internal ld-decode-package.json
+          TOP="$(tar -tzf "$ARCHIVE" | cut -d/ -f1 | sort -u | tr '\n' ' ')"
+          echo "$TOP ($(tar -tzf "$ARCHIVE" | wc -l) entries)"
+          [ "$TOP" = "_internal ld-decode ld-decode-gui ld-decode-package.json ld-decode-update " ] || {
+            echo "unexpected top level in $ARCHIVE: $TOP" >&2; exit 1; }
           ls -l "$ARCHIVE"
 
       - name: Build and test the .deb
@@ -324,12 +569,28 @@ jobs:
           set -euo pipefail
           sh packaging/linux/build-deb.sh "$VERSION" "${{ matrix.deb_arch }}" dist/stage .
           DEB="ld-decode-linux_${VERSION}_${{ matrix.deb_arch }}.deb"
+          dpkg-deb -f "$DEB" Package Version Architecture Depends Installed-Size
+          if [ "${{ matrix.arch }}" = arm64 ]; then
+            # The ARM64 window needs a newer glibc than this Ubuntu 22.04
+            # runner has: the linux-arm64-packages job installs it on 24.04.
+            # (A file, not a pipe into grep -q: grep would stop reading at the
+            # first match and pipefail would fail on dpkg-deb's broken pipe.)
+            dpkg-deb -c "$DEB" > "$RUNNER_TEMP/deb-contents.txt"
+            grep -q '/usr/lib/ld-decode-rust/ld-decode-gui$' "$RUNNER_TEMP/deb-contents.txt"
+            exit 0
+          fi
           sudo apt-get install -y "./$DEB"
           ld-decode --version | grep -q '^8\.'
           ld-decode-update info --json | tee /tmp/info.json
           python3 -c 'import json; i = json.load(open("/tmp/info.json")); assert i["package"] == "deb" and i["can_install"], i'
+          test -f /usr/share/applications/ld-decode-rust.desktop
+          command -v ld-decode-gui
+          QT_QPA_PLATFORM=offscreen ld-decode-gui --selftest | tee /tmp/gui-selftest.txt
+          grep -q 'package deb' /tmp/gui-selftest.txt
           sudo apt-get remove -y ld-decode-rust
           ! command -v ld-decode
+          ! command -v ld-decode-gui
+          test ! -e /usr/share/applications/ld-decode-rust.desktop
 
       - name: Build and test the AppImage
         env:
@@ -346,6 +607,10 @@ jobs:
           "$IMAGE" --help | grep -q -- '--threads'
           "$IMAGE" update info --json | tee /tmp/info.json
           python3 -c 'import json; i = json.load(open("/tmp/info.json")); assert i["package"] == "appimage" and i["can_install"], i'
+          if [ "${{ matrix.arch }}" = x86_64 ]; then
+            QT_QPA_PLATFORM=offscreen "$IMAGE" --selftest | tee /tmp/gui-selftest.txt
+            grep -q 'package appimage' /tmp/gui-selftest.txt
+          fi
 
       - name: Upload packages
         uses: actions/upload-artifact@v7
@@ -357,8 +622,48 @@ jobs:
             ld-decode-linux_*_${{ matrix.arch }}.AppImage
           if-no-files-found: error
 
+  linux-arm64-packages:
+    # The ARM64 window needs glibc 2.38 (PyQt6's Qt), the decoder 2.35: the
+    # linux job builds the ARM64 packages on Ubuntu 22.04, and this job
+    # installs and runs them on 24.04, where the window can start.
+    name: Linux (arm64) packages on Ubuntu 24.04
+    needs: linux
+    runs-on: ubuntu-24.04-arm
+    continue-on-error: true
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - name: Download the Linux ARM64 packages
+        uses: actions/download-artifact@v8
+        with:
+          name: ld-decode-linux-arm64
+          path: pkgs
+
+      - name: Install and run the .deb, the AppImage and the tar.gz
+        working-directory: pkgs
+        run: |
+          set -euo pipefail
+          ls -l
+          DEB="$(ls ld-decode-linux_*_arm64.deb)"
+          sudo apt-get update -qq
+          sudo apt-get install -y "./$DEB"
+          ld-decode --version | grep -q '^8\.'
+          ld-decode-gui --selftest | tee /tmp/deb.txt
+          grep -q 'package deb' /tmp/deb.txt
+          sudo apt-get remove -y ld-decode-rust
+          ! command -v ld-decode-gui
+          IMAGE="./$(ls ld-decode-linux_*_arm64.AppImage)"
+          chmod +x "$IMAGE"
+          APPIMAGE_EXTRACT_AND_RUN=1 "$IMAGE" --selftest | tee /tmp/appimage.txt
+          grep -q 'package appimage' /tmp/appimage.txt
+          mkdir folder
+          tar -xzf ld-decode-linux_*_arm64.tar.gz -C folder
+          folder/ld-decode-gui --selftest | tee /tmp/folder.txt
+          grep -q 'package linux-folder' /tmp/folder.txt
+
   macos:
     name: macOS (${{ matrix.arch }})
+    needs: gui
     runs-on: ${{ matrix.runner }}
     continue-on-error: ${{ matrix.arch == 'arm64' }}
     strategy:
@@ -435,21 +740,53 @@ jobs:
           dist/stage/ld-decode-update info --json | tee /tmp/info.json
           python3 -c 'import json, os; i = json.load(open("/tmp/info.json")); assert i["package"] == "macos-folder" and i["can_install"] and i["current"] == os.environ["VERSION"], i'
 
+      - name: Download the GUI bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: gui-bundle-macos-${{ matrix.arch }}
+          path: dist/gui-bundle
+
+      - name: Assemble ld-decode-rust.app
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          RELEASES_API: ${{ steps.version.outputs.releases_api }}
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -euo pipefail
+          rm -rf dist/app && mkdir -p dist/app
+          tar -xf dist/gui-bundle/gui-bundle.tar -C dist/app
+          APP=dist/app/ld-decode-rust.app
+          cp dist/stage/ld-decode dist/stage/ld-decode-update "$APP/Contents/MacOS/"
+          printf '{"version": "%s", "package": "macos-app", "arch": "%s", "releases_api": "%s"}\n' \
+            "$VERSION" "${{ matrix.arch }}" "$RELEASES_API" > "$APP/Contents/MacOS/ld-decode-package.json"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict --verbose=1 "$APP"
+          "$APP/Contents/MacOS/ld-decode-update" info --json | tee /tmp/info.json
+          python3 -c 'import json, os; i = json.load(open("/tmp/info.json")); assert i["package"] == "macos-app" and i["can_install"] and i["target"].endswith("ld-decode-rust.app"), i'
+          "$APP/Contents/MacOS/ld-decode-gui" --selftest | tee /tmp/gui-selftest.txt
+          grep -q 'package macos-app' /tmp/gui-selftest.txt
+
       - name: Package portable tar.gz and DMG
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          QT_QPA_PLATFORM: offscreen
         run: |
           set -euo pipefail
+          # The portable archive is the command-line folder (no window).
           ARCHIVE="ld-decode-macos_${VERSION}_${{ matrix.arch }}.tar.gz"
           tar -czf "$ARCHIVE" -C dist/stage ld-decode ld-decode-update ld-decode-package.json
           tar -tzf "$ARCHIVE"
-          bash packaging/macos/build-dmg.sh "$VERSION" "${{ matrix.arch }}" dist/stage .
+          bash packaging/macos/build-dmg.sh "$VERSION" "${{ matrix.arch }}" dist/app/ld-decode-rust.app .
           DMG="ld-decode-macos_${VERSION}_${{ matrix.arch }}.dmg"
           MNT="$(mktemp -d)"
           hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
-          "$MNT/ld-decode-rust/ld-decode" --version | grep -q '^8\.'
-          "$MNT/ld-decode-rust/ld-decode-update" info --json
-          hdiutil detach "$MNT"
+          trap 'hdiutil detach "$MNT" -quiet || hdiutil detach "$MNT" -force -quiet || true' EXIT
+          ls -la "$MNT"
+          test -L "$MNT/Applications"
+          "$MNT/ld-decode-rust.app/Contents/MacOS/ld-decode" --version | grep -q '^8\.'
+          "$MNT/ld-decode-rust.app/Contents/MacOS/ld-decode-update" info --json
+          codesign --verify --deep --strict "$MNT/ld-decode-rust.app"
+          "$MNT/ld-decode-rust.app/Contents/MacOS/ld-decode-gui" --selftest | grep -q 'SELFTEST OK'
 
       - name: Upload packages
         uses: actions/upload-artifact@v7
@@ -462,7 +799,7 @@ jobs:
 
   release:
     name: Create GitHub release
-    needs: [windows, linux, macos]
+    needs: [windows, linux, linux-arm64-packages, macos]
     if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
     runs-on: ubuntu-latest
     permissions:
@@ -513,6 +850,8 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
+          # The packages only, not the gui-bundle-* intermediates.
+          pattern: ld-decode-*
           path: dist
           merge-multiple: true
 
