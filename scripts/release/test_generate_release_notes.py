@@ -61,6 +61,8 @@ class Downloads(unittest.TestCase):
         self.assertIn(f"| macOS | [.dmg]({base}/ld-decode-macos_0.8.0_x86_64.dmg) · 7 MB |", text)
         self.assertIn("- ARM note.", text)
         self.assertIn("[decode-orc](https://github.com/decode-orc/decode-orc)", text)
+        self.assertIn("- `ld-decode-gui` is a window for `ld-decode`", text)
+        self.assertIn("Linux ARM64 window and .deb need glibc 2.38", text)
         self.assertIn(f"[SHA256SUMS.txt]({base}/SHA256SUMS.txt)", text)
         # A Windows zip must not land in the installer row, nor a macOS tar.gz in Linux's.
         self.assertEqual(text.count("_x86_64.zip"), 1)
@@ -71,6 +73,7 @@ class Downloads(unittest.TestCase):
         text = notes.render_downloads("o/r", "v0.8.0", only_x86, "ARM note.")
         self.assertIn("· 6 MB | — |", text)
         self.assertNotIn("ARM note.", text)
+        self.assertNotIn("glibc 2.38", text)
         self.assertEqual(notes.render_downloads("o/r", "v0.8.0", {}, "x"), "")
 
 
