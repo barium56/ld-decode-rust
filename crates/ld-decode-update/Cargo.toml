@@ -1,0 +1,21 @@
+[package]
+name = "ld-decode-update"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Checks for, downloads, verifies and installs ld-decode-rust release packages"
+
+[[bin]]
+name = "ld-decode-update"
+path = "src/main.rs"
+
+# Not part of the decode path: nothing here is linked into `ld-decode`, and the
+# decoder crates do not depend on it.
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# rustls (no system OpenSSL) so one Linux binary runs on every distribution.
+ureq = { version = "2", default-features = false, features = ["tls"] }
