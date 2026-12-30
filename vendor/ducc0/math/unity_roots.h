@@ -66,10 +66,10 @@ using namespace std;
 // glibc, whose results differ from UCRT's by 1-2 ulp on a few percent of
 // arguments -- and because twiddles are baked into every transform, that is the
 // dominant source of Linux-vs-Windows FFT drift. When DUCC_UCRT_SHIM is defined
-// (build.rs does that for every non-MSVC target) these helpers call bit-exact
+// (build.rs does that for every target but x86 MSVC) these helpers call bit-exact
 // ports of the UCRT functions instead, so both platforms build identical
-// twiddles from identical numbers. Windows keeps the platform libm, which *is*
-// UCRT, so nothing changes there.
+// twiddles from identical numbers. Windows on x86 keeps the platform libm,
+// which *is* that UCRT, so nothing changes there.
 #if defined(DUCC_UCRT_SHIM)
 // Implemented in crates/ld-decode/src/optimized/ucrt_math.rs; the C ABI keeps
 // the vendored header free of any Rust dependency at compile time.

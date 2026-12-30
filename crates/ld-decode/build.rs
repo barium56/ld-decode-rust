@@ -59,9 +59,10 @@ fn main() {
     // which disagree with UCRT's by 1-2 ulp on a few percent of arguments --
     // enough to move FFT output. Defining DUCC_UCRT_SHIM routes those calls to
     // the bit-exact UCRT ports in src/optimized/ucrt_math.rs, so both platforms
-    // build identical twiddles from identical numbers. Windows keeps the
-    // platform libm, which already *is* UCRT.
-    let ucrt_shim = !msvc;
+    // build identical twiddles from identical numbers. Windows on x86 keeps
+    // the platform libm, which already *is* UCRT; Windows on ARM64 has its
+    // own UCRT build, so it takes the ports like every other target.
+    let ucrt_shim = !(msvc && x86);
 
     // Engine-independent ducc translation units (no SIMD, compiled once).
     let mut base = cc::Build::new();
@@ -103,11 +104,25 @@ fn main() {
         // but AArch64 always has one and clang/gcc fuse `a * b + c` by default
         // (-ffp-contract=on), which moves ducc's rounding off scipy's (measured
         // 2026-12-30: the FFT goldens failed on Apple Silicon without it).
-        &[
-            ("sse2", &["-ffp-contract=off"], "duccq_sse2_"),
-            ("avx2fma", &["-ffp-contract=off"], "duccq_avx2fma_"),
-            ("avx2", &["-ffp-contract=off"], "duccq_avx2_"),
-        ]
+        //
+        // clang-cl does not take the GNU spelling: it warns "unknown argument
+        // ignored in clang-cl" (hidden by `.warnings(false)`) and keeps
+        // -ffp-contract=on, so on Windows ARM64 the flag goes to the clang
+        // driver through `/clang:` (measured 2026-12-30: 21 bit-exact tests
+        // failed there without it).
+        if msvc {
+            &[
+                ("sse2", &["/clang:-ffp-contract=off"], "duccq_sse2_"),
+                ("avx2fma", &["/clang:-ffp-contract=off"], "duccq_avx2fma_"),
+                ("avx2", &["/clang:-ffp-contract=off"], "duccq_avx2_"),
+            ]
+        } else {
+            &[
+                ("sse2", &["-ffp-contract=off"], "duccq_sse2_"),
+                ("avx2fma", &["-ffp-contract=off"], "duccq_avx2fma_"),
+                ("avx2", &["-ffp-contract=off"], "duccq_avx2_"),
+            ]
+        }
     };
     for (name, extra, prefix) in engines.iter().copied() {
         let src = format!("{out}/ducc_ffi_{name}.cc");
