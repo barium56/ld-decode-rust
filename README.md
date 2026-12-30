@@ -91,7 +91,9 @@ lists the SHA-256 of every file.
 The x86_64 Windows and Linux builds are the verified configuration (see
 [Platform support](#platform-support)); the x86_64 builds need a CPU with
 AVX2 and FMA. The macOS and ARM64 packages are built and smoke-tested by CI
-from the same sources.
+from the same sources; the macOS and Linux ARM64 decodes matched the x86_64
+Linux output byte for byte in a manual check, and the Windows ARM64 build has
+not been run on ARM64 hardware yet.
 
 ### Updating
 
@@ -367,11 +369,18 @@ platform-independent or bit-exact ports of the reference math library:
 - Rust code builds with `target-cpu=x86-64-v3` on x86-64 only.
 
 The release workflow also builds macOS (x86_64 and Apple Silicon), Linux ARM64
-and Windows ARM64 packages from the same sources. They pass the release-profile
-`cargo test` and the smoke test, but their decode output has not been checked
-byte for byte against the reference the way the x86-64 builds are; on ARM64 the
-128-bit ducc0 build uses NEON instead of SSE2. See
-[docs/RELEASING.md](docs/RELEASING.md) for how releases are built.
+and Windows ARM64 packages from the same sources. Two things keep them on the
+same numbers: off x86 the ducc0 engines are compiled without FMA contraction
+(`-ffp-contract=off`; on ARM64 the 128-bit build uses NEON instead of SSE2),
+and the filter design's prewarp uses a correctly rounded `tan`
+(`optimized/tan_dd.rs`) everywhere except x86-64 Linux and Windows, which keep
+the platform `tan` (macOS's is 1 ulp off on some of the prewarp arguments).
+The macOS x86_64, macOS ARM64 and Linux ARM64 builds pass the release-profile
+`cargo test`, and in a manual check (December 2026, not part of CI) their
+decodes of the functional-test captures were byte-identical to the Linux
+x86-64 build (6 decodes, 29 files). The Windows ARM64 build has not been run on
+ARM64 hardware yet. See [docs/RELEASING.md](docs/RELEASING.md) for how releases
+are built.
 
 ## Why the code looks strange
 
@@ -395,7 +404,6 @@ crates/ld-decode/       decoder library
   decode/               demod block, field pipeline, VITS, dropouts, EFM, audio, calibration, CVBS writer,
                         8.0 DSP stages (AC3-RF, RF echo, V4300D/audio spur cancel, PAL image cancel)
 crates/ld-decode-cli/   the `ld-decode` binary
-crates/ld-decode-update/ the `ld-decode-update` updater (release feed, SHA-256 check, per-package install)
   main.rs               argument parsing and window/refill loop
   reader.rs             input formats and seek behavior
   ldf_out.rs            `--RF_TBC` (`.tbc.ldf`) and `--write-test-ldf` writers
@@ -404,6 +412,7 @@ crates/ld-decode-update/ the `ld-decode-update` updater (release feed, SHA-256 c
   async_writer.rs       background writer thread
   async_db.rs           background `.tbc.db` thread
   prefetch.rs           prefetch/window helpers
+crates/ld-decode-update/ the `ld-decode-update` updater (release feed, SHA-256 check, per-package install)
 vendor/ducc0/           vendored FFT library, built by build.rs
 vendor/ducc_ffi.cc      C shim (compiled once per engine)
 scripts/                Python reference generators and dev tools
