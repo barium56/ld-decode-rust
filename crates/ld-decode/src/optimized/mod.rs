@@ -4,6 +4,7 @@ pub(crate) mod rsqrt;
 mod scale_field;
 pub(crate) mod sinc;
 mod sosfiltfilt;
+pub(crate) mod tan_dd;
 pub(crate) mod ucrt_atan2;
 pub(crate) mod ucrt_exp_log;
 pub(crate) mod ucrt_exp_log_tables;

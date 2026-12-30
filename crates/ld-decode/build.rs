@@ -99,10 +99,16 @@ fn main() {
         // No x86 SIMD: build the same portable TU under all three names. The
         // AVX2 engines are an x86-64 experiment; off x86 they are aliases, and
         // they are unreachable because the runtime feature gate is false.
+        //
+        // `-ffp-contract=off` keeps the parity rule off x86: x86-64 has no FMA
+        // instruction without -mfma, so the baseline build there cannot fuse,
+        // but AArch64 always has one and clang/gcc fuse `a * b + c` by default
+        // (-ffp-contract=on), which moves ducc's rounding off scipy's (measured
+        // 2026-12-30: the FFT goldens failed on Apple Silicon without it).
         &[
-            ("sse2", &[], "duccq_sse2_"),
-            ("avx2fma", &[], "duccq_avx2fma_"),
-            ("avx2", &[], "duccq_avx2_"),
+            ("sse2", &["-ffp-contract=off"], "duccq_sse2_"),
+            ("avx2fma", &["-ffp-contract=off"], "duccq_avx2fma_"),
+            ("avx2", &["-ffp-contract=off"], "duccq_avx2_"),
         ]
     };
     for (name, extra, prefix) in engines.iter().copied() {

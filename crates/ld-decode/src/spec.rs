@@ -318,6 +318,23 @@ fn numpy_log(x: f64) -> f64 {
     crate::optimized::ucrt_exp_log::log(x).unwrap_or_else(|| x.ln())
 }
 
+/// The C library `tan`, which is what `np.tan` calls (the bilinear prewarps).
+///
+/// glibc on x86-64 and the reference's UCRT return the correctly rounded value
+/// at every argument the filter variants use, so Linux and Windows x86-64 keep
+/// the platform call. Apple's libm rounds 4 of the 17 `butter_ba` prewarp
+/// arguments the other way (`construction_is_platform_independent` failed on
+/// macOS), and other libms are unmeasured, so every other platform uses the
+/// correctly rounded double-double evaluation in `optimized::tan_dd`.
+#[inline]
+fn numpy_tan(x: f64) -> f64 {
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "linux", target_os = "windows"))))]
+    if let Some(v) = crate::optimized::tan_dd::tan(x) {
+        return v;
+    }
+    x.tan()
+}
+
 /// The C library `pow`, which is what `np.power` and Python's float `**` call.
 ///
 /// A negative base with a non-integral exponent is a C99 domain error (NaN);
@@ -434,8 +451,8 @@ fn emphasis_iir(t1: f64, t2: f64, fs: f64) -> (Vec<f64>, Vec<f64>) {
     // fac=sqrt(2*fs), expands the order-1 polynomials, then normalizes by a[0].
     // Every multiply/divide below is a separate rounding, matching numpy elementwise
     // ops (no FMA, no reassociation).
-    let w1 = 2.0 * fs * ((1.0 / t1) / (2.0 * fs)).tan();
-    let w2 = 2.0 * fs * ((1.0 / t2) / (2.0 * fs)).tan();
+    let w1 = 2.0 * fs * numpy_tan((1.0 / t1) / (2.0 * fs));
+    let w2 = 2.0 * fs * numpy_tan((1.0 / t2) / (2.0 * fs));
 
     let k = w2 / w1; // zpk2tf gain
     let b1 = k * w1; // poly: k*(s + w1) -> [k, k*w1]
@@ -611,8 +628,8 @@ fn fma(a: f64, b: f64, c: f64) -> f64 {
 /// the lowest Butterworth order meeting the pass/stop specs plus the 3 dB
 /// frequency (normalized to Nyquist, for `butter_ba`).
 fn buttord_lowpass(wp: f64, ws: f64, gpass: f64, gstop: f64) -> (usize, f64) {
-    let passb = (PI * wp / 2.0).tan();
-    let stopb = (PI * ws / 2.0).tan();
+    let passb = numpy_tan(PI * wp / 2.0);
+    let stopb = numpy_tan(PI * ws / 2.0);
     let nat = stopb / passb;
     let gstop_lin = 10f64.powf(0.1 * gstop.abs());
     let gpass_lin = 10f64.powf(0.1 * gpass.abs());
@@ -1470,7 +1487,7 @@ pub(crate) fn np_cpow(a: Complex64, b: Complex64) -> Complex64 {
 /// notch bandstops and the dropout highpass.
 fn butter_ba(order: usize, wn: &[f64], band_type: FilterBandType) -> Result<(Vec<f64>, Vec<f64>)> {
     // iirfilter digital path: fs = 2.0, warped = 2*fs*tan(pi*Wn/fs).
-    let warped: Vec<f64> = wn.iter().map(|&w| 4.0 * (PI * (w / 2.0)).tan()).collect();
+    let warped: Vec<f64> = wn.iter().map(|&w| 4.0 * numpy_tan(PI * (w / 2.0))).collect();
 
     // buttap(order): p = -exp(i*pi*m/(2N)), m = -N+1, -N+3, ..., N-1.
     // scipy computes the angle as (1j*pi*m)/(2*N) -- a complex array divided
