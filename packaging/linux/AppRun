@@ -1,0 +1,26 @@
+#!/bin/sh
+# AppRun of the ld-decode-rust AppImage.
+#
+#   ld-decode-linux_<v>_<arch>.AppImage [ld-decode options] <INFILE> <OUTFILE>
+#       runs the decoder (no arguments: its --help)
+#   ld-decode-linux_<v>_<arch>.AppImage update [check|install|info ...]
+#       runs ld-decode-update, which replaces this AppImage file in place
+#
+# A symlink to the AppImage named ld-decode-update* runs the updater too.
+HERE="$(dirname "$(readlink -f "$0")")"
+BIN="${HERE}/usr/lib/ld-decode-rust"
+
+case "$(basename "${ARGV0:-ld-decode}")" in
+  ld-decode-update*) exec "${BIN}/ld-decode-update" "$@" ;;
+esac
+
+case "${1:-}" in
+  update | ld-decode-update)
+    shift
+    exec "${BIN}/ld-decode-update" "$@"
+    ;;
+  ld-decode)
+    shift
+    ;;
+esac
+exec "${BIN}/ld-decode" "$@"
