@@ -79,8 +79,6 @@ fn main() {
     if let Some(cxx) = find_cxx(msvc) {
         base.compiler(cxx);
     }
-    base.compile("duccfft_base");
-
     // The FFT shim, once per engine. The source is copied to a distinct
     // object-stem per engine so the cc crate's object files cannot collide.
     let shim = std::fs::read_to_string(format!("{vendor}/ducc_ffi.cc"))
@@ -146,6 +144,13 @@ fn main() {
         }
         b.compile(&format!("duccfft_{name}"));
     }
+
+    // After the engines: each `compile` adds its `rustc-link-lib`, and where the
+    // static libraries reach the linker one by one (the crate's own test
+    // binary; release binaries take them bundled in the rlib) GNU ld resolves
+    // left to right, so the threading code the engines call must come later.
+    // Base first broke the aarch64 Linux test link (2026-12-30, RockPro64).
+    base.compile("duccfft_base");
 
     // The C++ runtime is not on rustc's default link line outside MSVC (where
     // the CRT directives embedded in the objects pull it in). Without this the
