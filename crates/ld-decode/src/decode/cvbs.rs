@@ -204,53 +204,35 @@ struct C64 {
 }
 
 impl C64 {
+    /// numpy's SIMD complex multiply (`simd_cmul_f64`): one cross product
+    /// is fused into the other by FMA (`muladdsub`).
     fn mul(self, o: C64) -> C64 {
         C64 {
-            re: self.re * o.re - self.im * o.im,
-            im: self.re * o.im + self.im * o.re,
+            re: self.re.mul_add(o.re, -(self.im * o.im)),
+            im: self.re.mul_add(o.im, self.im * o.re),
         }
     }
+    /// `np.abs(complex128)` (numpy's scaled `m * sqrt(fma(q, q, 1))`).
     fn abs(self) -> f64 {
-        self.re.hypot(self.im)
+        crate::spec::np_abs(rustfft::num_complex::Complex64::new(self.re, self.im))
     }
 }
 
-/// numpy's `pairwise_sum_DOUBLE`: strict left-to-right below 8 elements,
-/// eight accumulators in blocks of up to 128, recursive halving above.
+/// numpy's `pairwise_sum_DOUBLE` (single owner:
+/// `decode::vits::pairwise_sum_f64`).
 fn pairwise_sum(a: &[f64]) -> f64 {
-    let n = a.len();
-    if n < 8 {
-        let mut res = -0.0f64;
-        for &v in a {
-            res += v;
-        }
-        return res;
-    }
-    if n <= 128 {
-        let mut r = [-0.0f64; 8];
-        let mut i = 0;
-        while i + 8 <= n {
-            for k in 0..8 {
-                r[k] += a[i + k];
-            }
-            i += 8;
-        }
-        let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
-        while i < n {
-            res += a[i];
-            i += 1;
-        }
-        return res;
-    }
-    let mut n2 = n / 2;
-    n2 -= n2 % 8;
-    pairwise_sum(&a[..n2]) + pairwise_sum(&a[n2..])
+    crate::decode::pairwise_sum_f64(a)
 }
 
+/// numpy's `CDOUBLE_pairwise_sum` (single owner:
+/// `spec::np_pairwise_sum_complex`).
 fn pairwise_sum_complex(a: &[(f64, f64)]) -> C64 {
-    let re: Vec<f64> = a.iter().map(|&(r, _)| r).collect();
-    let im: Vec<f64> = a.iter().map(|&(_, i)| i).collect();
-    C64 { re: pairwise_sum(&re), im: pairwise_sum(&im) }
+    let v: Vec<rustfft::num_complex::Complex64> = a
+        .iter()
+        .map(|&(re, im)| rustfft::num_complex::Complex64::new(re, im))
+        .collect();
+    let s = crate::spec::np_pairwise_sum_complex(&v);
+    C64 { re: s.re, im: s.im }
 }
 
 fn median(mut values: Vec<f64>) -> f64 {
@@ -292,15 +274,19 @@ fn py_mod(a: f64, b: f64) -> f64 {
 fn mean_complex_rotated(seg: &[f64], n_start: usize) -> C64 {
     let n = seg.len() as f64;
     let mean = pairwise_sum(seg) / n;
-    let mut re = Vec::with_capacity(seg.len());
-    let mut im = Vec::with_capacity(seg.len());
-    for (i, &v) in seg.iter().enumerate() {
-        let d = v - mean;
-        let ang = -0.5 * std::f64::consts::PI * (n_start + i) as f64;
-        re.push(d * ang.cos());
-        im.push(d * ang.sin());
-    }
-    C64 { re: pairwise_sum(&re) / n, im: pairwise_sum(&im) / n }
+    let pairs: Vec<(f64, f64)> = seg
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let d = v - mean;
+            let ang = -0.5 * std::f64::consts::PI * (n_start + i) as f64;
+            (d * crate::spec::numpy_cos(ang), d * crate::spec::numpy_sin(ang))
+        })
+        .collect();
+    let s = pairwise_sum_complex(&pairs);
+    // numpy's complex mean multiplies the sum by the reciprocal count.
+    let recip = 1.0 / n;
+    C64 { re: s.re * recip, im: s.im * recip }
 }
 
 /// `parse_build_version` from cvbs.py: the `(git_branch, git_commit)` a
@@ -1127,7 +1113,8 @@ impl CvbsWriter {
         if p.abs() == 0.0 {
             return None;
         }
-        let measured = py_mod(p.im.atan2(p.re).to_degrees() / 2.0, 90.0);
+        let measured =
+            py_mod(crate::spec::libm_atan2::call(p.im, p.re).to_degrees() / 2.0, 90.0);
         let delta = py_mod(PAL_LOCK_TARGET - measured + 45.0, 90.0) - 45.0;
         Some(delta)
     }
@@ -1200,7 +1187,8 @@ impl CvbsWriter {
         if p.abs() < 40.0 * phasors.len() as f64 / 4.0 {
             return;
         }
-        let measured = py_mod(p.im.atan2(p.re).to_degrees(), 360.0);
+        let measured =
+            py_mod(crate::spec::libm_atan2::call(p.im, p.re).to_degrees(), 360.0);
         let resid = py_mod(NTSC_LOCK_TARGET - measured + 45.0, 90.0) - 45.0;
         self.lock_residuals.push(resid);
     }
@@ -1471,7 +1459,9 @@ fn wav_header(data_len: u32) -> [u8; WAV_HEADER_LEN] {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_cvbs_frame, parse_build_version};
+    use super::{
+        encode_cvbs_frame, mean_complex_rotated, pairwise_sum_complex, parse_build_version, C64,
+    };
     use crate::request::CvbsEncoding;
     use crate::{REFERENCE_BRANCH, REFERENCE_COMMIT, REFERENCE_VERSION};
 
@@ -1524,5 +1514,53 @@ mod tests {
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(i16s, vec![4, 4, 1019, 1019, 1024, 1024, 32767, 32767]);
+    }
+
+    #[test]
+    fn phase_lock_numpy_complex_reductions_match_numpy() {
+        // Goldens from numpy 2.5.5: complex add.reduce uses the interleaved
+        // CDOUBLE_pairwise_sum, complex mean multiplies by 1/n, and complex
+        // multiply fuses one cross product with FMA (`muladdsub`).
+        let sum40: Vec<(f64, f64)> = (0..40)
+            .map(|i| {
+                (
+                    (((i * 7919 + 13) % 2003) - 1000) as f64,
+                    (((i * 104729 + 7) % 977) - 500) as f64,
+                )
+            })
+            .collect();
+        let s = pairwise_sum_complex(&sum40);
+        assert_eq!(s.re.to_bits(), 0x40a0ce0000000000);
+        assert_eq!(s.im.to_bits(), 0xc096d40000000000);
+        let recip40 = 1.0 / 40.0;
+        assert_eq!((s.re * recip40).to_bits(), 0x404ae33333333334);
+        assert_eq!((s.im * recip40).to_bits(), 0xc042433333333333);
+
+        let sum89: Vec<(f64, f64)> = (0..89)
+            .map(|i| {
+                (
+                    (((i * 37 + 5) % 101) * 125) as f64 / 1000.0 + 3.25,
+                    -((((i * 53 + 1) % 97) * 500) as f64 / 1000.0) - 1.5,
+                )
+            })
+            .collect();
+        let s = pairwise_sum_complex(&sum89);
+        assert_eq!(s.re.to_bits(), 0x408a640000000000);
+        assert_eq!(s.im.to_bits(), 0xc0a18f0000000000);
+        let recip89 = 1.0 / 89.0;
+        assert_eq!((s.re * recip89).to_bits(), 0x4022fa3f47e8fd1f);
+        assert_eq!((s.im * recip89).to_bits(), 0xc03940b81702e05c);
+
+        let p = C64 { re: 1234.5678901234567, im: -987.6543210987654 }
+            .mul(C64 { re: -543.210987654321, im: 678.9012345678901 });
+        assert_eq!(p.re.to_bits(), 0xc05bc6b851f745b1);
+        assert_eq!(p.im.to_bits(), 0x4134f9be580f95c3);
+
+        let seg: Vec<f64> = (0..40)
+            .map(|i| (((i * 7919 + 13) % 2003) - 1000) as f64)
+            .collect();
+        let b = mean_complex_rotated(&seg, 1000 + 98);
+        assert_eq!(b.re.to_bits(), 0x404ad3333333327d);
+        assert_eq!(b.im.to_bits(), 0xc00c9999999975fd);
     }
 }
