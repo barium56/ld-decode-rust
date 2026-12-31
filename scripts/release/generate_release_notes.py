@@ -62,9 +62,9 @@ DOWNLOAD_ROWS: list[tuple[str, str]] = [
 ARCH_COLUMN = {"x86_64": 0, "amd64": 0, "arm64": 1}
 
 DEFAULT_ARM64_NOTE = (
-    "ARM64 packages are built and smoke-tested by CI from the same sources. The Linux ARM64 and "
-    "Apple Silicon decodes were byte-identical to x86_64 Linux in a manual check (December 2026, not "
-    "part of CI); the Windows ARM64 build has not been run on ARM64 hardware yet."
+    "ARM64 packages are built and smoke-tested by CI from the same sources. The Linux ARM64, "
+    "Windows ARM64 and Apple Silicon decodes were byte-identical to x86_64 Linux in a manual check "
+    "(December 2026, not part of CI)."
 )
 
 

@@ -91,9 +91,8 @@ lists the SHA-256 of every file.
 The x86_64 Windows and Linux builds are the verified configuration (see
 [Platform support](#platform-support)); the x86_64 builds need a CPU with
 AVX2 and FMA. The macOS and ARM64 packages are built and smoke-tested by CI
-from the same sources; the macOS and Linux ARM64 decodes matched the x86_64
-Linux output byte for byte in a manual check, and the Windows ARM64 build has
-not been run on ARM64 hardware yet.
+from the same sources; the macOS, Linux ARM64 and Windows ARM64 decodes
+matched the x86_64 Linux output byte for byte in a manual check.
 
 ### Updating
 
@@ -375,18 +374,21 @@ platform-independent or bit-exact ports of the reference math library:
 - Rust code builds with `target-cpu=x86-64-v3` on x86-64 only.
 
 The release workflow also builds macOS (x86_64 and Apple Silicon), Linux ARM64
-and Windows ARM64 packages from the same sources. Two things keep them on the
+and Windows ARM64 packages from the same sources. Three things keep them on the
 same numbers: off x86 the ducc0 engines are compiled without FMA contraction
-(`-ffp-contract=off`; on ARM64 the 128-bit build uses NEON instead of SSE2),
-and the filter design's prewarp uses a correctly rounded `tan`
+(`-ffp-contract=off`, spelled `/clang:-ffp-contract=off` for clang-cl; on
+ARM64 the 128-bit build uses NEON instead of SSE2), ducc0's twiddles come
+from bit-exact ports of the x64 UCRT's `cos`/`sin` everywhere except x86
+Windows (whose libm is that UCRT), and the filter design's prewarp uses a
+correctly rounded `tan`
 (`optimized/tan_dd.rs`) everywhere except x86-64 Linux and Windows, which keep
 the platform `tan` (macOS's is 1 ulp off on some of the prewarp arguments).
-The macOS x86_64, macOS ARM64 and Linux ARM64 builds pass the release-profile
-`cargo test`, and in a manual check (December 2026, not part of CI) their
-decodes of the functional-test captures were byte-identical to the Linux
-x86-64 build (6 decodes, 29 files). The Windows ARM64 build has not been run on
-ARM64 hardware yet. See [docs/RELEASING.md](docs/RELEASING.md) for how releases
-are built.
+The macOS x86_64, macOS ARM64, Linux ARM64 and Windows ARM64 builds pass the
+release-profile `cargo test`, and in a manual check (December 2026, not part
+of CI) their decodes of the functional-test captures were byte-identical to
+the Linux x86-64 build (6 decodes, 29 files; Windows ARM64 on a Windows 11 VM
+on a Cortex-A72, ARMv8.0). See [docs/RELEASING.md](docs/RELEASING.md) for how
+releases are built.
 
 ## Why the code looks strange
 
