@@ -151,22 +151,29 @@ def render_downloads(repo: str, tag: str, assets: dict[str, int], arm64_note: st
         return ""
     lines = ["## Downloads", "", "| | x86_64 (Intel / AMD) | ARM64 |", "|---|---|---|", *rows, ""]
     lines += [
+        "- `ld-decode-gui` is a window for `ld-decode`: in the Start Menu (installer), the applications menu "
+        "(.deb), the AppImage run without arguments, the zip and the Linux tar.gz, and as `ld-decode-rust.app` "
+        "in the DMG (macOS 13 or newer; not notarized: allow its first start under System Settings > Privacy & "
+        "Security). The macOS tar.gz is the command line only.",
         "- The installer and the .deb put `ld-decode` and `ld-decode-update` on the PATH (the installer "
-        "asks); the zip, the tar.gz folders, the AppImage and the DMG folder run from wherever you put them.",
+        "asks); the zip, the tar.gz folders and the AppImage run from wherever you put them.",
         "- The x86_64 builds need a CPU with AVX2 and FMA (x86-64-v3: Intel Haswell / AMD Excavator, 2013-2015 "
         "or later).",
         "- `.flac` and `.ldf` captures are read through `ffmpeg` when it is on the PATH, otherwise with the "
         "built-in FLAC decoder.",
         "- The default CVBS output (`.cvbs`, `.meta`, audio, `.efm`) opens in "
-        "[decode-orc](https://github.com/decode-orc/decode-orc) and in "
-        "[tbc-tools](https://github.com/harrypm/tbc-tools) newer than v3.3.4; older tbc-tools versions "
-        "need the `--tbc` output (`.tbc` / `.tbc.db`).",
-        "- Updating: run `ld-decode-update` (Windows: Start Menu > *Check for ld-decode updates*; AppImage: "
+        "[decode-orc](https://github.com/decode-orc/decode-orc); `--tbc` writes the `.tbc` / `.tbc.db` "
+        "format of [tbc-tools](https://github.com/harrypm/tbc-tools).",
+        "- Updating: the window checks once a day (Update > Check for Updates any time), or run "
+        "`ld-decode-update` (Windows: Start Menu > *Check for ld-decode updates*; AppImage: "
         "`./ld-decode-linux_…AppImage update`). It downloads the file for your package from this page, checks "
         "its SHA-256 and installs it.",
     ]
     if any(re.search(r"_arm64[._]", name) for name in assets) and arm64_note:
         lines.append(f"- {arm64_note}")
+    if any(re.match(r"ld-decode-linux_.+_arm64\.", name) for name in assets):
+        lines.append("- The Linux ARM64 window and .deb need glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 39 or "
+                     "newer) because of PyQt6's ARM64 Qt; `ld-decode` from the ARM64 tar.gz or AppImage runs on 2.35.")
     if "SHA256SUMS.txt" in assets:
         lines.append(f"- SHA-256 of every file: [SHA256SUMS.txt]({base}/SHA256SUMS.txt).")
     return "\n".join(lines)

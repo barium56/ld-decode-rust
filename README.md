@@ -82,11 +82,25 @@ packages for Windows, Linux and macOS:
 | Linux | `.deb`, `.AppImage`, portable `.tar.gz` | `.deb`, `.AppImage`, portable `.tar.gz` |
 | macOS | `.dmg`, portable `.tar.gz` | `.dmg`, portable `.tar.gz` |
 
-Each package holds `ld-decode` and `ld-decode-update`. The Windows installer
-can add the program folder to `PATH`; the `.deb` puts both programs in
-`/usr/bin`. The `.zip`, the `.tar.gz` folders, the AppImage and the folder in
-the `.dmg` run from wherever you put them. `SHA256SUMS.txt` on the release page
-lists the SHA-256 of every file.
+Each package holds `ld-decode` and `ld-decode-update`, and all but the macOS
+`.tar.gz` also hold the window, `ld-decode-gui` (see [The window](#the-window)):
+
+- Windows: the installer adds a Start Menu entry for the window (a desktop
+  icon if you tick it) and can add the program folder to `PATH`. The `.zip`
+  holds the same files.
+- Linux: the `.deb` puts the programs in `/usr/bin` and the window in the
+  applications menu. The AppImage opens the window when it is run without
+  arguments and runs `ld-decode` when it is given some
+  (`./ld-decode-linux_<version>_<arch>.AppImage --PAL capture.ldf out`).
+- macOS: the `.dmg` holds `ld-decode-rust.app` (macOS 13 or newer, which Qt
+  6.11 needs); drag it to Applications. `ld-decode` and `ld-decode-update` are
+  inside it, in `ld-decode-rust.app/Contents/MacOS`. The `.tar.gz` is the
+  command-line programs alone, without Qt. The app is not notarized, so macOS
+  blocks its first start:
+  allow it under System Settings > Privacy & Security > *Open Anyway*.
+
+The `.zip`, the `.tar.gz` folders and the AppImage run from wherever you put
+them. `SHA256SUMS.txt` on the release page lists the SHA-256 of every file.
 
 The x86_64 Windows and Linux builds are the verified configuration (see
 [Platform support](#platform-support)); the x86_64 builds need a CPU with
@@ -110,7 +124,12 @@ ld-decode-update info             # what kind of package this copy is
 ```
 
 On Windows the Start Menu has *Check for ld-decode updates*; the AppImage runs
-the updater as `./ld-decode-linux_<version>_<arch>.AppImage update`.
+the updater as `./ld-decode-linux_<version>_<arch>.AppImage update`. The window
+uses the same updater: it checks once a day (Update > Check Automatically), and
+Update > Check for Updates shows a new version's release notes with *Install
+now*, *Skip this version* and *Later*. *Install now* installs the update,
+closes the window and starts the new version; while a decode is running it
+asks you to let it finish or stop it first.
 
 | Package | How an update is installed |
 |---|---|
@@ -118,7 +137,8 @@ the updater as `./ld-decode-linux_<version>_<arch>.AppImage update`.
 | Windows `.zip` | the new files are copied over the folder, after a running decode has finished |
 | `.deb` | `apt-get install` of the new `.deb` (through `sudo`, or `pkexec` outside a terminal) |
 | AppImage | the AppImage file is replaced |
-| `.tar.gz` / `.dmg` folder | the files in the folder are replaced |
+| `.tar.gz` folder | the files in the folder are replaced |
+| macOS app (`.dmg`) | `ld-decode-rust.app` is replaced by the one in the new `.dmg` |
 
 Each package carries a small marker file, `ld-decode-package.json`, that tells
 the updater which package it is. A copy built from source has none: it can
@@ -126,6 +146,41 @@ check for releases but does not install them. State (skipped versions, last
 check) is kept in `%APPDATA%\ld-decode-rust`, `~/Library/Application
 Support/ld-decode-rust` or `~/.config/ld-decode-rust`; `LD_DECODE_UPDATE_HOME`
 moves it.
+
+## The window
+
+`ld-decode-gui` is a small Qt window (PyQt6) that runs `ld-decode` for you:
+
+- **Decode** tab: the capture (Browse, or drop a file on the window), the
+  output base name (it follows the capture until you change it), NTSC / PAL /
+  NTSC-J, CVBS (as ld-decode writes it: 10-bit for PAL, 16-bit for NTSC) or
+  TBC (16-bit) output, threads, start frame, length, the audio switches,
+  other options as text, and the exact command line it will run.
+- **Start / Pause / Stop** under the tabs; the status and speed sit at the
+  right of the tab row. Progress is the size of the output file against the
+  capture's length. **Stop** sends Ctrl-C, so `ld-decode` closes its files
+  properly; a second Stop, or 15 seconds without an exit, ends it.
+- **Log** tab: `ld-decode`'s output with Copy, Save and Clear. A failed decode
+  brings it to the front.
+- Dark by default (View > Dark Mode). Settings are kept in
+  `ld-decode-rust/ld-decode-gui.ini` under `%APPDATA%` (Windows) or
+  `~/.config` (Linux, macOS).
+
+It runs the `ld-decode` and `ld-decode-update` next to it; `LD_DECODE_BIN` and
+`LD_DECODE_UPDATE_BIN` point it elsewhere, and from a checkout it also finds a
+cargo build or the programs on `PATH`:
+
+```bash
+python3 -m pip install -r gui/requirements.txt   # PyQt6 and PyInstaller, pinned by SHA-256
+cargo build --release
+python3 gui/ld_decode_gui.py
+```
+
+On Linux ARM64 the window needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13,
+Fedora 39 and later): PyQt6's ARM64 Qt is built on a newer system than the
+decoder. The ARM64 `.deb` needs the same. `ld-decode` itself, from the
+`.tar.gz` or the AppImage, still runs on glibc 2.35. `gui/tests` holds the window's tests
+(`python3 -m unittest discover -s gui/tests`).
 
 ## Quick start
 
@@ -421,6 +476,7 @@ crates/ld-decode-cli/   the `ld-decode` binary
   async_db.rs           background `.tbc.db` thread
   prefetch.rs           prefetch/window helpers
 crates/ld-decode-update/ the `ld-decode-update` updater (release feed, SHA-256 check, per-package install)
+gui/                    `ld-decode-gui`, the Qt window (PyQt6), its PyInstaller build and tests
 vendor/ducc0/           vendored FFT library, built by build.rs
 vendor/ducc_ffi.cc      C shim (compiled once per engine)
 scripts/                Python reference generators and dev tools

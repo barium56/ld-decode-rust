@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build ld-decode-linux_<version>_<x86_64|arm64>.AppImage from a staged program
-# folder (ld-decode, ld-decode-update).
+# folder (ld-decode, ld-decode-update, ld-decode-gui and its _internal folder).
+# Started with no arguments the AppImage opens the window (see AppRun).
 #
 #   packaging/linux/build-appimage.sh <version> <x86_64|arm64> <stage-dir> <out-dir>
 #
@@ -62,7 +63,8 @@ rm -f "$LIB/ld-decode-package.json"
 printf '{"version": "%s", "package": "appimage", "arch": "%s", "releases_api": "%s"}\n' \
   "$VERSION" "$ARCH" "${RELEASES_API:-https://api.github.com/repos/barium56/ld-decode-rust/releases}" \
   > "$LIB/ld-decode-package.json"
-for tool in ld-decode ld-decode-update; do
+for tool in ld-decode ld-decode-update ld-decode-gui; do
+  [ -e "$LIB/$tool" ] || continue
   ln -s "../lib/ld-decode-rust/$tool" "$APPDIR/usr/bin/$tool"
 done
 

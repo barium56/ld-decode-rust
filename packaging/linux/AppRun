@@ -1,20 +1,90 @@
 #!/bin/sh
 # AppRun of the ld-decode-rust AppImage.
 #
+#   ld-decode-linux_<v>_<arch>.AppImage                 opens the window (ld-decode-gui)
+#   ld-decode-linux_<v>_<arch>.AppImage gui [CAPTURE]   the same
 #   ld-decode-linux_<v>_<arch>.AppImage [ld-decode options] <INFILE> <OUTFILE>
-#       runs the decoder (no arguments: its --help)
+#       runs the decoder (--help: its options)
 #   ld-decode-linux_<v>_<arch>.AppImage update [check|install|info ...]
 #       runs ld-decode-update, which replaces this AppImage file in place
 #
-# A symlink to the AppImage named ld-decode-update* runs the updater too.
+# With no arguments and no display, the decoder's --help is shown instead.
+# A symlink to the AppImage named ld-decode-update* or ld-decode-gui* runs that
+# program. Opening the window registers the AppImage with the desktop (a user
+# .desktop file and icon, so the taskbar can match the window to a launcher);
+# LD_DECODE_NO_INTEGRATION=1 skips that.
 HERE="$(dirname "$(readlink -f "$0")")"
 BIN="${HERE}/usr/lib/ld-decode-rust"
 
+integrate() {
+  # Only from a real AppImage file: HERE is a temporary mount.
+  [ -n "${APPIMAGE:-}" ] && [ -f "${APPIMAGE}" ] || return 0
+  [ -z "${LD_DECODE_NO_INTEGRATION:-}" ] || return 0
+  # Characters that would need more .desktop escaping: skip.
+  case "${APPIMAGE}" in *[\"\`\$\\]*) return 0 ;; esac
+  data="${XDG_DATA_HOME:-${HOME}/.local/share}"
+  apps="${data}/applications"
+  icons="${data}/icons/hicolor/256x256/apps"
+  desktop="${apps}/ld-decode-rust.desktop"
+  mkdir -p "${apps}" "${icons}" 2>/dev/null || return 0
+  exec_path="$(printf '%s' "${APPIMAGE}" | sed 's/%/%%/g')"
+  tmp="${desktop}.tmp.$$"
+  cat > "${tmp}" 2>/dev/null <<EOF || return 0
+[Desktop Entry]
+Type=Application
+Name=ld-decode-rust
+GenericName=LaserDisc RF decoder
+Comment=Decode LaserDisc RF captures with ld-decode
+Exec="${exec_path}" gui %f
+TryExec=${APPIMAGE}
+Icon=ld-decode-rust
+Terminal=false
+Categories=AudioVideo;Video;
+StartupWMClass=ld-decode-gui
+EOF
+  changed=0
+  if [ -f "${desktop}" ] && cmp -s "${tmp}" "${desktop}"; then
+    rm -f "${tmp}"
+  elif mv -f "${tmp}" "${desktop}" 2>/dev/null; then
+    changed=1
+  else
+    rm -f "${tmp}"
+  fi
+  icon="${HERE}/usr/share/icons/hicolor/256x256/apps/ld-decode-rust.png"
+  if [ -f "${icon}" ] && ! cmp -s "${icon}" "${icons}/ld-decode-rust.png" 2>/dev/null; then
+    cp -f "${icon}" "${icons}/ld-decode-rust.png" 2>/dev/null && changed=1
+  fi
+  if [ "${changed}" -eq 1 ]; then
+    update-desktop-database "${apps}" >/dev/null 2>&1 || true
+    gtk-update-icon-cache -f -t "${data}/icons/hicolor" >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+gui() {
+  integrate || true
+  exec "${BIN}/ld-decode-gui" "$@"
+}
+
 case "$(basename "${ARGV0:-ld-decode}")" in
   ld-decode-update*) exec "${BIN}/ld-decode-update" "$@" ;;
+  ld-decode-gui*) gui "$@" ;;
 esac
 
 case "${1:-}" in
+  "")
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -x "${BIN}/ld-decode-gui" ]; then
+      gui
+    fi
+    exec "${BIN}/ld-decode" --help
+    ;;
+  gui | ld-decode-gui)
+    shift
+    gui "$@"
+    ;;
+  --selftest | --selftest-bundle)
+    exec "${BIN}/ld-decode-gui" "$@"
+    ;;
   update | ld-decode-update)
     shift
     exec "${BIN}/ld-decode-update" "$@"
