@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ld-decode
+GenericName=LaserDisc RF decoder
+Comment=Rust port of the ld-decode 8.0 LaserDisc RF decoder (command line)
+Exec=ld-decode
+Icon=ld-decode-rust
+Terminal=true
+NoDisplay=true
+Categories=AudioVideo;Video;

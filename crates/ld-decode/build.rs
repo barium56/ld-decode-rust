@@ -59,9 +59,10 @@ fn main() {
     // which disagree with UCRT's by 1-2 ulp on a few percent of arguments --
     // enough to move FFT output. Defining DUCC_UCRT_SHIM routes those calls to
     // the bit-exact UCRT ports in src/optimized/ucrt_math.rs, so both platforms
-    // build identical twiddles from identical numbers. Windows keeps the
-    // platform libm, which already *is* UCRT.
-    let ucrt_shim = !msvc;
+    // build identical twiddles from identical numbers. Windows on x86 keeps
+    // the platform libm, which already *is* UCRT; Windows on ARM64 has its
+    // own UCRT build, so it takes the ports like every other target.
+    let ucrt_shim = !(msvc && x86);
 
     // Engine-independent ducc translation units (no SIMD, compiled once).
     let mut base = cc::Build::new();
@@ -79,8 +80,6 @@ fn main() {
     if let Some(cxx) = find_cxx(msvc) {
         base.compiler(cxx);
     }
-    base.compile("duccfft_base");
-
     // The FFT shim, once per engine. The source is copied to a distinct
     // object-stem per engine so the cc crate's object files cannot collide.
     let shim = std::fs::read_to_string(format!("{vendor}/ducc_ffi.cc"))
@@ -99,11 +98,31 @@ fn main() {
         // No x86 SIMD: build the same portable TU under all three names. The
         // AVX2 engines are an x86-64 experiment; off x86 they are aliases, and
         // they are unreachable because the runtime feature gate is false.
-        &[
-            ("sse2", &[], "duccq_sse2_"),
-            ("avx2fma", &[], "duccq_avx2fma_"),
-            ("avx2", &[], "duccq_avx2_"),
-        ]
+        //
+        // `-ffp-contract=off` keeps the parity rule off x86: x86-64 has no FMA
+        // instruction without -mfma, so the baseline build there cannot fuse,
+        // but AArch64 always has one and clang/gcc fuse `a * b + c` by default
+        // (-ffp-contract=on), which moves ducc's rounding off scipy's (measured
+        // 2026-12-30: the FFT goldens failed on Apple Silicon without it).
+        //
+        // clang-cl does not take the GNU spelling: it warns "unknown argument
+        // ignored in clang-cl" (hidden by `.warnings(false)`) and keeps
+        // -ffp-contract=on, so on Windows ARM64 the flag goes to the clang
+        // driver through `/clang:` (measured 2026-12-30: 21 bit-exact tests
+        // failed there without it).
+        if msvc {
+            &[
+                ("sse2", &["/clang:-ffp-contract=off"], "duccq_sse2_"),
+                ("avx2fma", &["/clang:-ffp-contract=off"], "duccq_avx2fma_"),
+                ("avx2", &["/clang:-ffp-contract=off"], "duccq_avx2_"),
+            ]
+        } else {
+            &[
+                ("sse2", &["-ffp-contract=off"], "duccq_sse2_"),
+                ("avx2fma", &["-ffp-contract=off"], "duccq_avx2fma_"),
+                ("avx2", &["-ffp-contract=off"], "duccq_avx2_"),
+            ]
+        }
     };
     for (name, extra, prefix) in engines.iter().copied() {
         let src = format!("{out}/ducc_ffi_{name}.cc");
@@ -140,6 +159,13 @@ fn main() {
         }
         b.compile(&format!("duccfft_{name}"));
     }
+
+    // After the engines: each `compile` adds its `rustc-link-lib`, and where the
+    // static libraries reach the linker one by one (the crate's own test
+    // binary; release binaries take them bundled in the rlib) GNU ld resolves
+    // left to right, so the threading code the engines call must come later.
+    // Base first broke the aarch64 Linux test link (2026-12-30, RockPro64).
+    base.compile("duccfft_base");
 
     // The C++ runtime is not on rustc's default link line outside MSVC (where
     // the CRT directives embedded in the objects pull it in). Without this the

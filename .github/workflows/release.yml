@@ -1,19 +1,37 @@
 name: "Build and release binary"
 
-# Tag a commit `v<version>` (or dispatch this workflow with a release_tag) to
-# publish the decoder as versioned archives on a GitHub release: a Windows
-# `.zip` and a Linux `.tar.gz`, both x86-64.
+# Tag a commit `v<version>` (or dispatch this workflow with a release_tag and
+# create_release) to publish the decoder for Windows, Linux and macOS, x86_64
+# and ARM64:
 #
-# This is the single build recipe for distributable artifacts. The `release`
-# job is gated on a tag or on `create_release=true`, but `build-decode` is not:
-# dispatching with the defaults produces the archives as run artifacts and
-# publishes nothing, which is the "just give me a binary" path (there is no
-# separate build-only workflow to drift out of sync with this one).
+#   Windows  ld-decode-windows_<v>_<arch>_setup.exe   installer (Inno Setup)
+#            ld-decode-windows_<v>_<arch>.zip         portable
+#   Linux    ld-decode-linux_<v>_<amd64|arm64>.deb
+#            ld-decode-linux_<v>_<arch>.AppImage
+#            ld-decode-linux_<v>_<arch>.tar.gz        portable
+#   macOS    ld-decode-macos_<v>_<arch>.dmg
+#            ld-decode-macos_<v>_<arch>.tar.gz        portable
+#   SHA256SUMS.txt
 #
-# The Linux runner is pinned to ubuntu-22.04 rather than ubuntu-latest so the
-# released binary links against glibc 2.35 and runs on older distributions; the
-# vendored ducc0 FFT stays at the 128-bit baseline ISA because that is the
-# parity requirement, not an oversight (see crates/ld-decode/build.rs).
+# Every package holds `ld-decode`, `ld-decode-update` and a package marker
+# (`ld-decode-package.json`) that tells the updater which of these files
+# updates it (crates/ld-decode-update). The portable archives keep the flat
+# layout of earlier releases: the programs sit at the top of the archive.
+#
+# The release notes come from scripts/release/generate_release_notes.py: a
+# Downloads table, docs/release-notes/<tag>.md when it exists, the commits
+# since the previous tag grouped by area, new contributors and the compare link.
+#
+# This is still the single build recipe for distributable artifacts: the build
+# jobs are not gated, so a dispatch with the defaults produces every package as
+# a run artifact and publishes nothing.
+#
+# Kept from the verified configuration (see ci.yml): nightly-2026-10-29,
+# `.cargo/config.toml`'s x86-64-v3 (so no RUSTFLAGS here), ducc0 at the 128-bit
+# baseline, Windows x86_64 on windows-2022 (VS 18's STL rejects the clang-cl
+# build of ducc0) and Linux x86_64 on ubuntu-22.04 (glibc 2.35 floor). The ARM64
+# builds use the same sources; they may fail without holding the release back
+# (`continue-on-error`), and their decodes are not parity-checked yet.
 
 on:
   workflow_dispatch:
@@ -24,11 +42,11 @@ on:
         type: string
         default: "nightly-2026-10-29"
       release_tag:
-        description: "Tag to release when manually dispatched (example: v0.2.0)"
+        description: "Tag to release when manually dispatched (example: v0.8.0)"
         required: false
         type: string
       create_release:
-        description: "Create a GitHub release and upload the built asset"
+        description: "Create a GitHub release and upload the built assets"
         required: false
         type: boolean
         default: false
@@ -41,25 +59,23 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  RUST_TOOLCHAIN: ${{ github.event.inputs.toolchain || 'nightly-2026-10-29' }}
 
 jobs:
-  build-decode:
-    name: Build decoder (${{ matrix.os }} ${{ matrix.arch }})
+  windows:
+    name: Windows (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.arch == 'arm64' }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows
+          - arch: x86_64
             runner: windows-2022
-            arch: x86_64
             target: x86_64-pc-windows-msvc
-            bin: ld-decode.exe
-          - os: linux
-            runner: ubuntu-22.04
-            arch: x86_64
-            target: x86_64-unknown-linux-gnu
-            bin: ld-decode
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -70,44 +86,33 @@ jobs:
       - name: Resolve build version
         id: version
         shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/}"
-          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
-            VERSION="${{ github.event.inputs.release_tag }}"
-          else
-            VERSION="$(git describe --tags --always --dirty)"
-          fi
-          VERSION="${VERSION#v}"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Building version ${VERSION} for ${{ matrix.target }}"
+        env:
+          RELEASE_TAG_INPUT: ${{ github.event.inputs.release_tag }}
+        run: bash .github/scripts/release-version.sh
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
-          # Defaults to the nightly this port is developed and verified with:
-          # several tests assert bit-level agreement with scipy 1.18.1
-          # references, and codegen drift between nightlies moves them. The
-          # dispatch input exists so an artifact can be built with another
-          # toolchain on purpose -- it is empty on a tag push, hence the
-          # fallback.
-          toolchain: ${{ github.event.inputs.toolchain || 'nightly-2026-10-29' }}
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
 
-      - name: Install C++ toolchain and FFmpeg
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential clang ffmpeg
-          clang++ --version | head -1
-
-      - name: Install FFmpeg
-        if: runner.os == 'Windows'
+      - name: Check for clang-cl
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          choco install ffmpeg --yes --no-progress
+          # build.rs compiles the vendored ducc0 with clang-cl (MSVC ABI).
+          $clang = 'C:\Program Files\LLVM\bin\clang-cl.exe'
+          if (-not (Test-Path $clang)) { $clang = (Get-Command clang-cl -ErrorAction SilentlyContinue).Source }
+          if (-not $clang) { throw 'LLVM clang-cl is not installed on this runner' }
+          & $clang --version
+
+      - name: Install FFmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+          }
           if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
             throw 'FFmpeg was not added to PATH'
           }
@@ -118,79 +123,346 @@ jobs:
 
       - name: Test (release profile)
         shell: bash
-        # This step needs no Python: there is one committed scipy golden set and
-        # both platforms reproduce it, because non-Windows targets take their
-        # sin/cos from the bit-exact UCRT ports rather than from glibc. `ci.yml`
-        # owns the `--verify` gate on that set (Windows) and the drift census
-        # (Linux).
         run: cargo test --workspace --release --target "${{ matrix.target }}"
 
       - name: Smoke test the decoder
         shell: bash
-        run: bash .github/scripts/smoke.sh "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+        run: bash .github/scripts/smoke.sh "target/${{ matrix.target }}/release/ld-decode.exe"
 
-      - name: Package versioned archive (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION='${{ steps.version.outputs.version }}'
-          SRC="target/${{ matrix.target }}/release/${{ matrix.bin }}"
-          [ -f "$SRC" ] || { echo "missing $SRC" >&2; exit 1; }
-          mkdir -p dist
-          cp "$SRC" "dist/ld-decode"
-          ARCHIVE="ld-decode-linux_${VERSION}_${{ matrix.arch }}.tar.gz"
-          tar -czf "$ARCHIVE" -C dist ld-decode
-          ENTRIES="$(tar -tzf "$ARCHIVE")"
-          echo "$ENTRIES"
-          [ "$(printf '%s\n' "$ENTRIES" | wc -l)" -eq 1 ] || {
-            echo "Expected 1 entry in $ARCHIVE" >&2; exit 1; }
-          [ "$ENTRIES" = "ld-decode" ] || {
-            echo "Archive entry is nested; expected flat layout: $ENTRIES" >&2; exit 1; }
-          ls -l "$ARCHIVE"
-
-      - name: Package versioned ZIP (Windows)
-        if: runner.os == 'Windows'
+      - name: Stage the program folder
         shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          RELEASES_API: ${{ steps.version.outputs.releases_api }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $Version = '${{ steps.version.outputs.version }}'
-          $BinPath = "target\${{ matrix.target }}\release\${{ matrix.bin }}"
-          if (-not (Test-Path $BinPath)) { throw "missing $BinPath" }
-          $ZipName = "ld-decode-windows_${Version}_${{ matrix.arch }}.zip"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          # The archive is versioned (name above); the executable inside is plain
-          # `ld-decode.exe` so users always get a stable path regardless of release.
-          Copy-Item -Path $BinPath -Destination "dist\ld-decode.exe" -Force
-          Compress-Archive -Path @("dist\ld-decode.exe") -DestinationPath $ZipName -Force
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $ZipName))
-          try {
-            if ($zip.Entries.Count -ne 1) {
-              throw "Expected 1 entry in $ZipName, found $($zip.Entries.Count)"
-            }
-            foreach ($entry in $zip.Entries) {
-              if ($entry.FullName -ne "ld-decode.exe") {
-                throw "ZIP entry should be flat `ld-decode.exe`, found: $($entry.FullName)"
-              }
-            }
-          } finally {
-            $zip.Dispose()
+          $stage = 'dist\stage'
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          foreach ($exe in 'ld-decode.exe', 'ld-decode-update.exe') {
+            Copy-Item "target\${{ matrix.target }}\release\$exe" $stage
           }
-          Get-Item $ZipName | Format-List Name, Length
+          $marker = [ordered]@{ version = $env:VERSION; package = 'windows-zip'; arch = '${{ matrix.arch }}'; releases_api = $env:RELEASES_API }
+          [IO.File]::WriteAllText("$PWD\$stage\ld-decode-package.json", ($marker | ConvertTo-Json -Compress) + "`n")
+          $info = & "$stage\ld-decode-update.exe" info --json | ConvertFrom-Json
+          $info | Format-List
+          if ($info.package -ne 'windows-zip' -or -not $info.can_install -or $info.current -ne $env:VERSION) {
+            throw "the staged updater does not see a portable Windows package of $env:VERSION"
+          }
 
-      - name: Upload versioned archive
+      - name: Package portable ZIP
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = "ld-decode-windows_$($env:VERSION)_${{ matrix.arch }}.zip"
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path 'dist\stage\*' -DestinationPath $zip
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
+          try {
+            $names = @($archive.Entries | ForEach-Object { $_.FullName })
+          } finally {
+            $archive.Dispose()
+          }
+          $names
+          $want = @('ld-decode.exe', 'ld-decode-update.exe', 'ld-decode-package.json')
+          if (Compare-Object ($names | Sort-Object) ($want | Sort-Object)) {
+            throw "unexpected ZIP entries: $($names -join ', ')"
+          }
+          Get-Item $zip | Format-List Name, Length
+
+      - name: Build installer
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          RELEASES_API: ${{ steps.version.outputs.releases_api }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$($env:VERSION)" "/DArch=${{ matrix.arch }}" "/DSourceDir=$PWD\dist\stage" `
+            "/DOutDir=$PWD" "/DReleasesApi=$($env:RELEASES_API)" packaging\windows\ld-decode.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item "ld-decode-windows_$($env:VERSION)_${{ matrix.arch }}_setup.exe" | Format-List Name, Length
+
+      - name: Install, use and uninstall the installer
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'ld-decode-install-test'
+          $setup = "ld-decode-windows_$($env:VERSION)_${{ matrix.arch }}_setup.exe"
+          $p = Start-Process -FilePath ".\$setup" -Wait -PassThru -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/TASKS=addtopath', "/DIR=`"$dir`"")
+          if ($p.ExitCode -ne 0) { throw "setup exited $($p.ExitCode)" }
+          $version = & "$dir\ld-decode.exe" --version
+          if ($version -notmatch '^8\.') { throw "ld-decode --version printed '$version'" }
+          $info = & "$dir\ld-decode-update.exe" info --json | ConvertFrom-Json
+          $info | Format-List
+          if ($info.package -ne 'windows-setup' -or -not $info.can_install) { throw 'installed copy is not seen as installed' }
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (-not ($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $dir.TrimEnd('\') })) { throw 'install folder not added to PATH' }
+          $p = Start-Process -FilePath "$dir\unins000.exe" -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          if ($p.ExitCode -ne 0) { throw "uninstall exited $($p.ExitCode)" }
+          # The uninstaller removes itself shortly after it returns.
+          Start-Sleep -Seconds 5
+          if (Test-Path "$dir\ld-decode.exe") { throw 'uninstall left ld-decode.exe behind' }
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if ($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $dir.TrimEnd('\') }) { throw 'uninstall left the folder on PATH' }
+          'installer OK'
+
+      - name: Upload packages
         uses: actions/upload-artifact@v7
         with:
-          name: ld-decode-release-${{ matrix.os }}-${{ matrix.arch }}
+          name: ld-decode-windows-${{ matrix.arch }}
           path: |
-            ld-decode-windows_*.zip
-            ld-decode-linux_*.tar.gz
+            ld-decode-windows_*_${{ matrix.arch }}.zip
+            ld-decode-windows_*_${{ matrix.arch }}_setup.exe
+          if-no-files-found: error
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.arch == 'arm64' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve build version
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG_INPUT: ${{ github.event.inputs.release_tag }}
+        run: bash .github/scripts/release-version.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - name: Install C++ toolchain, FFmpeg and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang ffmpeg dpkg-dev binutils curl ca-certificates file
+          clang++ --version | head -1
+
+      - name: Build release
+        run: cargo build --release --workspace --target "${{ matrix.target }}"
+
+      - name: Test (release profile)
+        run: cargo test --workspace --release --target "${{ matrix.target }}"
+
+      - name: Test the release notes generator
+        if: matrix.arch == 'x86_64'
+        run: python3 -m unittest -v scripts/release/test_generate_release_notes.py
+
+      - name: Smoke test the decoder
+        run: bash .github/scripts/smoke.sh "target/${{ matrix.target }}/release/ld-decode"
+
+      - name: Stage the program folder
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          RELEASES_API: ${{ steps.version.outputs.releases_api }}
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist/stage
+          cp "target/${{ matrix.target }}/release/ld-decode" dist/stage/
+          cp "target/${{ matrix.target }}/release/ld-decode-update" dist/stage/
+          # ld-decode ships with its debug info as before; the updater does not need any.
+          strip --strip-debug dist/stage/ld-decode-update
+          printf '{"version": "%s", "package": "linux-folder", "arch": "%s", "releases_api": "%s"}\n' \
+            "$VERSION" "${{ matrix.arch }}" "$RELEASES_API" > dist/stage/ld-decode-package.json
+          dist/stage/ld-decode-update info --json | tee /tmp/info.json
+          python3 - <<'EOF'
+          import json, os
+          info = json.load(open("/tmp/info.json"))
+          assert info["package"] == "linux-folder" and info["can_install"], info
+          assert info["current"] == os.environ["VERSION"], info
+          EOF
+
+      - name: Package portable tar.gz
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="ld-decode-linux_${VERSION}_${{ matrix.arch }}.tar.gz"
+          tar -czf "$ARCHIVE" -C dist/stage ld-decode ld-decode-update ld-decode-package.json
+          ENTRIES="$(tar -tzf "$ARCHIVE" | sort | tr '\n' ' ')"
+          echo "$ENTRIES"
+          [ "$ENTRIES" = "ld-decode ld-decode-package.json ld-decode-update " ] || {
+            echo "unexpected entries in $ARCHIVE: $ENTRIES" >&2; exit 1; }
+          ls -l "$ARCHIVE"
+
+      - name: Build and test the .deb
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          RELEASES_API: ${{ steps.version.outputs.releases_api }}
+        run: |
+          set -euo pipefail
+          sh packaging/linux/build-deb.sh "$VERSION" "${{ matrix.deb_arch }}" dist/stage .
+          DEB="ld-decode-linux_${VERSION}_${{ matrix.deb_arch }}.deb"
+          sudo apt-get install -y "./$DEB"
+          ld-decode --version | grep -q '^8\.'
+          ld-decode-update info --json | tee /tmp/info.json
+          python3 -c 'import json; i = json.load(open("/tmp/info.json")); assert i["package"] == "deb" and i["can_install"], i'
+          sudo apt-get remove -y ld-decode-rust
+          ! command -v ld-decode
+
+      - name: Build and test the AppImage
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          RELEASES_API: ${{ steps.version.outputs.releases_api }}
+          APPIMAGE_TOOLS_DIR: ${{ runner.temp }}/appimage-tools
+        run: |
+          set -euo pipefail
+          sh packaging/linux/build-appimage.sh "$VERSION" "${{ matrix.arch }}" dist/stage .
+          IMAGE="./ld-decode-linux_${VERSION}_${{ matrix.arch }}.AppImage"
+          # No FUSE in a CI container: the runtime unpacks to a temporary folder instead.
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          "$IMAGE" --version | grep -q '^8\.'
+          "$IMAGE" --help | grep -q -- '--threads'
+          "$IMAGE" update info --json | tee /tmp/info.json
+          python3 -c 'import json; i = json.load(open("/tmp/info.json")); assert i["package"] == "appimage" and i["can_install"], i'
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: ld-decode-linux-${{ matrix.arch }}
+          path: |
+            ld-decode-linux_*_${{ matrix.arch }}.tar.gz
+            ld-decode-linux_*_${{ matrix.deb_arch }}.deb
+            ld-decode-linux_*_${{ matrix.arch }}.AppImage
+          if-no-files-found: error
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.arch == 'arm64' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            deployment_target: "10.15"
+            ffmpeg: ffmpeg-darwin-x64.gz
+            ffmpeg_sha256: 929b375c1182d956c51f7ac25e0b2b0411fb01f6f407aa15c9758efeb4242106
+          - arch: arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            deployment_target: "11.0"
+            ffmpeg: ffmpeg-darwin-arm64.gz
+            ffmpeg_sha256: 8923876afa8db5585022d7860ec7e589af192f441c56793971276d450ed3bbfa
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve build version
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG_INPUT: ${{ github.event.inputs.release_tag }}
+        run: bash .github/scripts/release-version.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - name: Install FFmpeg (pinned static build, for the tests)
+        run: |
+          set -euo pipefail
+          # No Homebrew: one pinned static binary, checked against its SHA-256.
+          mkdir -p "$RUNNER_TEMP/ffmpeg-bin"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/ffmpeg.gz" \
+            "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/${{ matrix.ffmpeg }}"
+          echo "${{ matrix.ffmpeg_sha256 }}  $RUNNER_TEMP/ffmpeg.gz" | shasum -a 256 -c -
+          gunzip -c "$RUNNER_TEMP/ffmpeg.gz" > "$RUNNER_TEMP/ffmpeg-bin/ffmpeg"
+          chmod +x "$RUNNER_TEMP/ffmpeg-bin/ffmpeg"
+          echo "$RUNNER_TEMP/ffmpeg-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/ffmpeg-bin/ffmpeg" -hide_banner -version | head -1
+
+      - name: Build release
+        run: cargo build --release --workspace --target "${{ matrix.target }}"
+
+      - name: Test (release profile)
+        run: cargo test --workspace --release --target "${{ matrix.target }}"
+
+      - name: Smoke test the decoder
+        run: bash .github/scripts/smoke.sh "target/${{ matrix.target }}/release/ld-decode"
+
+      - name: Stage the program folder
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          RELEASES_API: ${{ steps.version.outputs.releases_api }}
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist/stage
+          cp "target/${{ matrix.target }}/release/ld-decode" "target/${{ matrix.target }}/release/ld-decode-update" dist/stage/
+          codesign --force --sign - dist/stage/ld-decode dist/stage/ld-decode-update
+          printf '{"version": "%s", "package": "macos-folder", "arch": "%s", "releases_api": "%s"}\n' \
+            "$VERSION" "${{ matrix.arch }}" "$RELEASES_API" > dist/stage/ld-decode-package.json
+          dist/stage/ld-decode-update info --json | tee /tmp/info.json
+          python3 -c 'import json, os; i = json.load(open("/tmp/info.json")); assert i["package"] == "macos-folder" and i["can_install"] and i["current"] == os.environ["VERSION"], i'
+
+      - name: Package portable tar.gz and DMG
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="ld-decode-macos_${VERSION}_${{ matrix.arch }}.tar.gz"
+          tar -czf "$ARCHIVE" -C dist/stage ld-decode ld-decode-update ld-decode-package.json
+          tar -tzf "$ARCHIVE"
+          bash packaging/macos/build-dmg.sh "$VERSION" "${{ matrix.arch }}" dist/stage .
+          DMG="ld-decode-macos_${VERSION}_${{ matrix.arch }}.dmg"
+          MNT="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
+          "$MNT/ld-decode-rust/ld-decode" --version | grep -q '^8\.'
+          "$MNT/ld-decode-rust/ld-decode-update" info --json
+          hdiutil detach "$MNT"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: ld-decode-macos-${{ matrix.arch }}
+          path: |
+            ld-decode-macos_*_${{ matrix.arch }}.tar.gz
+            ld-decode-macos_*_${{ matrix.arch }}.dmg
           if-no-files-found: error
 
   release:
     name: Create GitHub release
-    needs: [build-decode]
+    needs: [windows, linux, macos]
     if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
     runs-on: ubuntu-latest
     permissions:
@@ -235,42 +507,38 @@ jobs:
         run: |
           set -euo pipefail
           PREVIOUS_TAG="$(git describe --tags --abbrev=0 --match "v*" "${RELEASE_TAG}^" 2>/dev/null || true)"
-          if [ -n "$PREVIOUS_TAG" ]; then
-            echo "Using release notes range: ${PREVIOUS_TAG}..${RELEASE_TAG}"
-          else
-            echo "No previous release tag found before ${RELEASE_TAG}; generating notes from full history."
-          fi
           echo "previous_tag=${PREVIOUS_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Release notes range: ${PREVIOUS_TAG:-(start)}..${RELEASE_TAG}"
 
       - name: Download build artifacts
-        # v8 here against upload-artifact@v7 in the two jobs above is deliberate,
-        # not an oversight: the artifact format's cross-compatibility break was
-        # at the v4 boundary (v3 uploads are unreadable by v4+ download), and
-        # both of these are well past it, each pinned to its own latest major.
         uses: actions/download-artifact@v8
         with:
-          path: artifacts
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Generate release notes
-        id: notes
         shell: bash
         env:
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
           PREVIOUS_TAG: ${{ steps.previous.outputs.previous_tag }}
         run: |
           set -euo pipefail
-          if [ -n "$PREVIOUS_TAG" ]; then
-            gh api --method POST -H "Accept: application/vnd.github+json" \
-              "/repos/${{ github.repository }}/releases/generate-notes" \
-              -f tag_name="$RELEASE_TAG" \
-              -f previous_tag_name="$PREVIOUS_TAG" \
-              --jq '.body' > release-notes.md
-          else
-            gh api --method POST -H "Accept: application/vnd.github+json" \
-              "/repos/${{ github.repository }}/releases/generate-notes" \
-              -f tag_name="$RELEASE_TAG" \
-              --jq '.body' > release-notes.md
-          fi
+          ARGS=(-f tag_name="$RELEASE_TAG")
+          [ -n "$PREVIOUS_TAG" ] && ARGS+=(-f previous_tag_name="$PREVIOUS_TAG")
+          gh api --method POST -H "Accept: application/vnd.github+json" \
+            "/repos/${{ github.repository }}/releases/generate-notes" "${ARGS[@]}" --jq '.body' > api-notes.md
+          python3 scripts/release/generate_release_notes.py \
+            --repo "${{ github.repository }}" --tag "$RELEASE_TAG" --previous-tag "$PREVIOUS_TAG" \
+            --api-notes-file api-notes.md --assets-dir dist --output release-notes.md
           cat release-notes.md
 
       - name: Publish GitHub release
@@ -279,14 +547,12 @@ jobs:
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
+          TITLE="ld-decode-rust $RELEASE_TAG"
           if gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "Release $RELEASE_TAG already exists; refreshing release notes."
-            gh release edit "$RELEASE_TAG" --repo "${{ github.repository }}" --notes-file release-notes.md
+            echo "Release $RELEASE_TAG already exists; refreshing its title and notes."
+            gh release edit "$RELEASE_TAG" --repo "${{ github.repository }}" --title "$TITLE" --notes-file release-notes.md
           else
-            gh release create "$RELEASE_TAG" \
-              --repo "${{ github.repository }}" \
-              --title "$RELEASE_TAG" \
-              --notes-file release-notes.md
+            gh release create "$RELEASE_TAG" --repo "${{ github.repository }}" --title "$TITLE" --notes-file release-notes.md
           fi
 
       - name: Upload release assets
@@ -295,19 +561,11 @@ jobs:
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          ASSETS="$(find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \))"
-          if [ -z "$ASSETS" ]; then
-            echo "No release assets found under artifacts/" >&2
-            exit 1
-          fi
-          echo "Uploading release assets:"
-          printf '%s\n' $ASSETS
-          gh release upload "$RELEASE_TAG" $ASSETS --repo "${{ github.repository }}" --clobber
+          gh release upload "$RELEASE_TAG" dist/* --repo "${{ github.repository }}" --clobber
 
       - name: Mark release as latest
         continue-on-error: true
         shell: bash
         env:
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
-        run: |
-          gh release edit "$RELEASE_TAG" --repo "${{ github.repository }}" --latest
+        run: gh release edit "$RELEASE_TAG" --repo "${{ github.repository }}" --latest
