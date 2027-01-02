@@ -958,6 +958,70 @@ pub(crate) fn np_cmul(a: Complex64, b: Complex64) -> Complex64 {
     )
 }
 
+/// numpy's `CDOUBLE_pairwise_sum` (complex `add.reduce`): the buffer is
+/// viewed as interleaved real/imag doubles, so the eight accumulators
+/// interleave real and imaginary lanes; blocks of up to 128 doubles (64
+/// complex) use the fixed reduction tree, larger sums halve recursively.
+pub(crate) fn np_pairwise_sum_complex(v: &[Complex64]) -> Complex64 {
+    if v.is_empty() {
+        return Complex64::new(0.0, 0.0);
+    }
+    let n = v.len() * 2;
+    if n < 8 {
+        let mut re = -0.0f64;
+        let mut im = -0.0f64;
+        for c in v {
+            re += c.re;
+            im += c.im;
+        }
+        return Complex64::new(re, im);
+    }
+    if n <= 128 {
+        let mut r = [
+            v[0].re, v[0].im, v[1].re, v[1].im, v[2].re, v[2].im, v[3].re, v[3].im,
+        ];
+        let limit = n - n % 8;
+        let mut i = 8;
+        while i < limit {
+            let j = i / 2;
+            r[0] += v[j].re;
+            r[1] += v[j].im;
+            r[2] += v[j + 1].re;
+            r[3] += v[j + 1].im;
+            r[4] += v[j + 2].re;
+            r[5] += v[j + 2].im;
+            r[6] += v[j + 3].re;
+            r[7] += v[j + 3].im;
+            i += 8;
+        }
+        let mut re = (r[0] + r[2]) + (r[4] + r[6]);
+        let mut im = (r[1] + r[3]) + (r[5] + r[7]);
+        for c in &v[limit / 2..] {
+            re += c.re;
+            im += c.im;
+        }
+        return Complex64::new(re, im);
+    }
+    let n2 = {
+        let half = n / 2;
+        half - half % 8
+    };
+    let k = n2 / 2;
+    let lo = np_pairwise_sum_complex(&v[..k]);
+    let hi = np_pairwise_sum_complex(&v[k..]);
+    Complex64::new(lo.re + hi.re, lo.im + hi.im)
+}
+
+/// `np.mean` of a complex128 array: pairwise sum times the reciprocal count.
+pub(crate) fn np_mean_complex(v: &[Complex64]) -> Complex64 {
+    if v.is_empty() {
+        return Complex64::new(f64::NAN, f64::NAN);
+    }
+    let s = np_pairwise_sum_complex(v);
+    let recip = 1.0 / v.len() as f64;
+    Complex64::new(s.re * recip, s.im * recip)
+}
+
 /// Element-wise [`np_cmul`] over slices: `out[i] = np_cmul(a[i], b[i])`.
 ///
 /// The scalar form is two rounded products feeding one FMA each, written over
@@ -3470,6 +3534,50 @@ fn ifft_real(data: &[Complex64], blocklen: usize) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `np.add.reduce`/`np.mean` of complex128 arrays: numpy reduces the
+    /// interleaved real/imag doubles as one 8-accumulator pairwise stream
+    /// (so n=323 takes the recursive >128-double split).  Goldens from numpy
+    /// 2.x (reference Python build).
+    #[test]
+    fn np_complex_pairwise_sum_matches_numpy() {
+        let make = |n: usize| -> Vec<Complex64> {
+            (0..n)
+                .map(|i| {
+                    let i = i as i64;
+                    let re = ((i * 7919 + 13) % 2003 - 1000) as f64 / 7.0 + i as f64 * 1e-9;
+                    let im = ((i * 104729 + 7) % 977 - 500) as f64 / 13.0 - i as f64 * 1e-9;
+                    Complex64::new(re, im)
+                })
+                .collect()
+        };
+        let empty = np_pairwise_sum_complex(&[]);
+        assert_eq!(empty.re.to_bits(), 0x0000000000000000);
+        assert_eq!(empty.im.to_bits(), 0x0000000000000000);
+        assert!(np_mean_complex(&[]).re.is_nan());
+        assert_eq!(crate::decode::pairwise_sum_f64(&[]).to_bits(), 0x0000000000000000);
+        // (n, sum.re, sum.im, mean.re, mean.im)
+        let gold: [(usize, u64, u64, u64, u64); 9] = [
+            (1, 0xc061a00000000000, 0xc042f62762762762, 0xc061a00000000000, 0xc042f62762762762),
+            (3, 0x405b5b6db6dea658, 0xc0517b13b13e4c53, 0x40423cf3cf3f1990, 0xc0374ec4ec53106e),
+            (4, 0x406ad6db6dba140f, 0xc050000000067144, 0x404ad6db6dba140f, 0xc030000000067144),
+            (6, 0x407816db6dbae238, 0xc0209d89d91e632c, 0x40500f3cf3d1ec25, 0xbff6276276d32ee5),
+            (7, 0x407c2db6db7359f7, 0xc040d89d8a05b668, 0x40501a1f58d43368, 0xc01340b40b743e2d),
+            (8, 0x407f700000078424, 0xc0463b13b17734da, 0x404f700000078424, 0xc0163b13b17734da),
+            (64, 0xc044124913a8f57d, 0xc05740000874a9db, 0xbfe4124913a8f57d, 0xbff740000874a9db),
+            (65, 0xc0659ffffba34f00, 0xc058589d9291ff96, 0xc0054ad4a8ff51b9, 0xbff7f8baa7f236bb),
+            (323, 0x4056edb7b58b8290, 0xc0769d8a0f24fccb, 0x3fd22c28fbad2f35, 0xbff1ec9cf9c621eb),
+        ];
+        for (n, sr, si, mr, mi) in gold {
+            let z = make(n);
+            let s = np_pairwise_sum_complex(&z);
+            assert_eq!(s.re.to_bits(), sr, "n={n} sum.re");
+            assert_eq!(s.im.to_bits(), si, "n={n} sum.im");
+            let m = np_mean_complex(&z);
+            assert_eq!(m.re.to_bits(), mr, "n={n} mean.re");
+            assert_eq!(m.im.to_bits(), mi, "n={n} mean.im");
+        }
+    }
 
     /// Both 2T peak-gain helpers run numpy's `np.fft.fft`/`ifft`; these PAL
     /// bit patterns were captured from Python 8.0.0 (numpy 2.5.5) and pin

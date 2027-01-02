@@ -190,18 +190,9 @@ fn calcpsnr_weighted(field: &Field, slice: (usize, usize)) -> Option<f64> {
     if n < 32 {
         return None;
     }
-    // np.polyfit(x, data, 1): least-squares linear fit.
-    let xb = (n - 1) as f64 / 2.0;
-    let yb = mean(&data);
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for (i, &y) in data.iter().enumerate() {
-        let dx = i as f64 - xb;
-        num += dx * (y - yb);
-        den += dx * dx;
-    }
-    let slope = num / den;
-    let intercept = yb - slope * xb;
+    // np.polyfit(x, data, 1) and np.polyval(p, x) with x = np.arange(n).
+    let x: Vec<f64> = (0..n).map(|i| i as f64).collect();
+    let (slope, intercept) = crate::decode::metrics::polyfit_1(&x, &data);
     let noise: Vec<f64> = data
         .iter()
         .enumerate()
@@ -810,6 +801,9 @@ fn mean_f64(values: &[u16]) -> f64 {
 /// Validated bit-exact vs bundled numpy 2.5.5 np.sum/np.mean/np.std (13.5k cases).
 pub(crate) fn pairwise_sum_f64(values: &[f64]) -> f64 {
     let n = values.len();
+    if n == 0 {
+        return 0.0;
+    }
     if n < 8 {
         let mut res = -0.0f64;
         for &v in values {

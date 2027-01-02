@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use crate::decode::field::Field;
+use crate::decode::pairwise_sum_f64;
 use super::lapack_lsq;
 use rustfft::num_complex::Complex64;
 use rustfft::FftPlanner;
@@ -23,46 +24,11 @@ pub(crate) fn hanning(n: usize) -> Vec<f64> {
         .collect()
 }
 
-/// numpy's pairwise summation (`add.reduce`) for contiguous float64 rows of
-/// up to 128 elements: 8 accumulators stride 8, a fixed reduction tree,
-/// then the trailing elements in order.
-fn pairwise_sum_np(v: &[f64]) -> f64 {
-    let n = v.len();
-    if n == 0 {
-        return 0.0;
-    }
-    if n < 8 {
-        let mut res = 0.0f64;
-        for &x in v {
-            res += x;
-        }
-        return res;
-    }
-    if n <= 128 {
-        let mut r = [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]];
-        let mut i = 8usize;
-        let stop = n - (n % 8);
-        while i < stop {
-            for j in 0..8 {
-                r[j] += v[i + j];
-            }
-            i += 8;
-        }
-        let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
-        while i < n {
-            res += v[i];
-            i += 1;
-        }
-        return res;
-    }
-    v.iter().sum()
-}
-
 fn mean_np(v: &[f64]) -> f64 {
     if v.is_empty() {
         0.0
     } else {
-        pairwise_sum_np(v) / v.len() as f64
+        pairwise_sum_f64(v) / v.len() as f64
     }
 }
 
@@ -92,7 +58,7 @@ fn std_np(v: &[f64]) -> f64 {
             d * d
         })
         .collect();
-    (pairwise_sum_np(&sq) / v.len() as f64).sqrt()
+    (pairwise_sum_f64(&sq) / v.len() as f64).sqrt()
 }
 
 pub(crate) fn median(mut v: Vec<f64>) -> f64 {
@@ -574,17 +540,24 @@ pub(crate) fn staircase_linearity(line_ire: &[f64], fs_mhz: f64) -> Option<(f64,
     Some((per_ire, lumas.len()))
 }
 
+/// NumPy `np.polyfit(x, y, 1)` bit for bit: Vandermonde [x, 1] with column
+/// scaling, then `np.linalg.lstsq` (OpenBLAS DGELSD emulation), then the
+/// coefficients divided back by the column scales.
 pub(crate) fn polyfit_1(x: &[f64], y: &[f64]) -> (f64, f64) {
-    let xm = mean(x);
-    let ym = mean(y);
-    let mut sxx = 0.0;
-    let mut sxy = 0.0;
-    for i in 0..x.len() {
-        sxx += (x[i] - xm) * (x[i] - xm);
-        sxy += (x[i] - xm) * (y[i] - ym);
+    let m = x.len();
+    let mut s0 = -0.0f64;
+    for &v in x {
+        s0 += v * v;
     }
-    let slope = sxy / sxx;
-    (slope, ym - slope * xm)
+    let scale0 = s0.sqrt();
+    let scale1 = (m as f64).sqrt();
+    let mut a_col = vec![0.0f64; 2 * m];
+    for i in 0..m {
+        a_col[i] = x[i] / scale0;
+        a_col[m + i] = 1.0 / scale1;
+    }
+    let c = lapack_lsq::lstsq_m2(&a_col, y, m);
+    (c[0] / scale0, c[1] / scale1)
 }
 
 fn multiburst_window_scan(y: &[f64], fs_mhz: f64, wlen: usize, step: usize) -> Vec<(f64, f64, f64)> {
@@ -626,7 +599,7 @@ fn multiburst_window_scan(y: &[f64], fs_mhz: f64, wlen: usize, step: usize) -> V
         let (a, b, c) = (spec[k - 1], spec[k], spec[k + 1]);
         let e_pk = a * a + b * b + c * c;
         let sq: Vec<f64> = spec.iter().map(|&v| v * v).collect();
-        let esum = pairwise_sum_np(&sq);
+        let esum = pairwise_sum_f64(&sq);
         if e_pk < 0.8 * esum {
             continue;
         }
@@ -782,17 +755,22 @@ pub(crate) fn measure_vits_dg_staircase(field: &Field) -> Option<(f64, f64, usiz
             }
             zone.truncate(usable);
             let luma = mean_np(&zone);
-            let mut pr = 0.0f64;
-            let mut pi = 0.0f64;
-            for (k, &v) in zone.iter().enumerate() {
-                let ang = -0.5 * std::f64::consts::PI * k as f64;
-                let d = v - luma;
-                pr += d * ang.cos();
-                pi += d * ang.sin();
-            }
-            let phasor = Complex64::new(pr / usable as f64, pi / usable as f64);
+            // np.mean((zone - luma) * np.exp(-0.5j*np.pi*np.arange(usable)))
+            let prod: Vec<Complex64> = zone
+                .iter()
+                .enumerate()
+                .map(|(k, &v)| {
+                    let ang = -0.5 * std::f64::consts::PI * k as f64;
+                    let e = Complex64::new(
+                        crate::spec::numpy_cos(ang),
+                        crate::spec::numpy_sin(ang),
+                    );
+                    crate::spec::np_cmul(Complex64::new(v - luma, 0.0), e)
+                })
+                .collect();
+            let phasor = crate::spec::np_mean_complex(&prod);
             lumas.push(luma);
-            amps.push(2.0 * phasor.norm());
+            amps.push(2.0 * crate::spec::np_abs(phasor));
             phasors.push(phasor);
         }
         if !ok || lumas.len() != zones.len() {
@@ -824,8 +802,8 @@ pub(crate) fn measure_vits_dg_staircase(field: &Field) -> Option<(f64, f64, usiz
         let mut relative = Vec::with_capacity(phasors.len());
         let c0 = phasors[0].conj();
         for &p in &phasors {
-            let z = p * c0;
-            relative.push(z.im.atan2(z.re) * 180.0 / std::f64::consts::PI);
+            let z = crate::spec::np_cmul(p, c0);
+            relative.push(crate::spec::libm_atan2::call(z.im, z.re).to_degrees());
         }
         if relative.iter().any(|v| v.abs() > 90.0) {
             continue;
@@ -963,4 +941,47 @@ pub(crate) fn measure_vits_multiburst(field: &Field) -> Option<(Vec<(f64, f64)>,
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::polyfit_1;
+
+    fn hx(s: &str) -> f64 {
+        f64::from_bits(u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap())
+    }
+
+    /// `polyfit_1` against `np.polyfit(x, y, 1)` goldens (numpy 2.5.5 / OpenBLAS
+    /// 0.3.34, reference Python build): six-zone DG staircases (amplitudes and
+    /// relative phases), staircase-linearity fits and long PSNR detrends.
+    #[test]
+    fn polyfit_1_matches_numpy() {
+        let txt = include_str!("../../tests/data/polyfit_goldens.txt");
+        let mut x: Vec<f64> = Vec::new();
+        let mut y: Vec<f64> = Vec::new();
+        let mut ncase = 0;
+        let mut bad = 0;
+        for line in txt.lines() {
+            let mut it = line.split_whitespace();
+            match it.next() {
+                Some("x") => x = it.map(hx).collect(),
+                Some("y") => y = it.map(hx).collect(),
+                Some("CASE") => {}
+                Some("c") => {
+                    assert_eq!(x.len(), y.len());
+                    let c0 = hx(it.next().unwrap());
+                    let c1 = hx(it.next().unwrap());
+                    let (s, i) = polyfit_1(&x, &y);
+                    ncase += 1;
+                    if s.to_bits() != c0.to_bits() || i.to_bits() != c1.to_bits() {
+                        bad += 1;
+                    }
+                }
+                Some(other) => panic!("unexpected golden line token {other:?} in {line:?}"),
+                None => {}
+            }
+        }
+        assert!(ncase >= 16);
+        assert_eq!(bad, 0, "{bad}/{ncase} polyfit cases differ from numpy");
+    }
 }

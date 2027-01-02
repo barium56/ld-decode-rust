@@ -1956,15 +1956,15 @@ fn dlalsd(n: usize, d: &mut [f64], e: &mut [f64], b: &mut [f64], ldb: usize) -> 
         }
     }
     // DGEMM('T','N',N,1,N,1,VT,N,B,LDB,0,out,N): 4x8 kernel sequential FMA.
-    let mut out = [0.0f64; 3];
-    for i in 0..3 {
+    let mut out = vec![0.0f64; n];
+    for i in 0..n {
         let mut acc = 0.0f64;
-        for k in 0..3 {
-            acc = vt[i * 3 + k].mul_add(b[k], acc);
+        for k in 0..n {
+            acc = vt[i * n + k].mul_add(b[k], acc);
         }
         out[i] = acc;
     }
-    for i in 0..3 {
+    for i in 0..n {
         b[i] = out[i];
     }
     dlascl(1.0, orgnrm, n, 1, d, 0, n);
@@ -1973,20 +1973,16 @@ fn dlalsd(n: usize, d: &mut [f64], e: &mut [f64], b: &mut [f64], ldb: usize) -> 
     rank
 }
 
-// ---------------------------------------------------------------- DGELSD (m x 3)
+// ---------------------------------------------------------------- DGELSD (m x 2, m x 3)
 
-/// Solve min ||A x - b||_2 for an m x 3 matrix A given column-major in `a_col`
-/// (length 3*m: column 0, 1, 2) and right-hand side `b` (length m), matching
-/// NumPy's `np.linalg.lstsq(A, b, rcond=None)[0]` bit for bit.
-pub(crate) fn lstsq_m3(a_col: &[f64], b_in: &[f64], m: usize) -> [f64; 3] {
-    let n = 3usize;
+fn lstsq_small(a_col: &[f64], b_in: &[f64], m: usize, n: usize) -> Vec<f64> {
     let ldb = m.max(n);
     let mut a = a_col.to_vec();
     let mut b = vec![0.0f64; ldb];
     for i in 0..m {
         b[i] = b_in[i];
     }
-    let mut tau = [0.0f64; 3];
+    let mut tau = vec![0.0f64; n];
     dgeqr2(m, n, &mut a, 0, m, &mut tau, 0);
     dorm2r(true, false, m, 1, n, &a, 0, m, &tau, 0, &mut b, 0, ldb);
     for j in 0..n - 1 {
@@ -1994,10 +1990,10 @@ pub(crate) fn lstsq_m3(a_col: &[f64], b_in: &[f64], m: usize) -> [f64; 3] {
             a[1 + i + j * m] = 0.0;
         }
     }
-    let mut d = [0.0f64; 3];
-    let mut e = [0.0f64; 3];
-    let mut tauq = [0.0f64; 3];
-    let mut taup = [0.0f64; 3];
+    let mut d = vec![0.0f64; n];
+    let mut e = vec![0.0f64; n];
+    let mut tauq = vec![0.0f64; n];
+    let mut taup = vec![0.0f64; n];
     dgebd2(
         n,
         n,
@@ -2016,5 +2012,21 @@ pub(crate) fn lstsq_m3(a_col: &[f64], b_in: &[f64], m: usize) -> [f64; 3] {
     dormbr(true, true, false, n, 1, n, &a, 0, m, &tauq, 0, &mut b, 0, ldb);
     dlalsd(n, &mut d, &mut e, &mut b, ldb);
     dormbr(false, true, true, n, 1, n, &a, 0, m, &taup, 0, &mut b, 0, ldb);
-    [b[0], b[1], b[2]]
+    b[..n].to_vec()
+}
+
+/// Solve min ||A x - b||_2 for an m x 3 matrix A given column-major in `a_col`
+/// (length 3*m: column 0, 1, 2) and right-hand side `b` (length m), matching
+/// NumPy's `np.linalg.lstsq(A, b, rcond=None)[0]` bit for bit.
+pub(crate) fn lstsq_m3(a_col: &[f64], b_in: &[f64], m: usize) -> [f64; 3] {
+    let v = lstsq_small(a_col, b_in, m, 3);
+    [v[0], v[1], v[2]]
+}
+
+/// Solve min ||A x - b||_2 for an m x 2 matrix A given column-major in `a_col`
+/// (length 2*m: column 0, 1) and right-hand side `b` (length m), matching
+/// NumPy's `np.linalg.lstsq(A, b, rcond=None)[0]` bit for bit.
+pub(crate) fn lstsq_m2(a_col: &[f64], b_in: &[f64], m: usize) -> [f64; 2] {
+    let v = lstsq_small(a_col, b_in, m, 2);
+    [v[0], v[1]]
 }
